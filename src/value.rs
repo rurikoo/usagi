@@ -87,39 +87,52 @@ pub(crate) fn fits(value: &Value<'_>, expected: &Type) -> bool {
         | (Value::Float(_), Type::Float)
         | (Value::Double(_), Type::Double) => true,
         (Value::Null, Type::Object(_) | Type::Array(_)) => true,
-        (Value::String(_), Type::Object(name)) => matches!(
-            name.as_str(),
-            "java/lang/String"
-                | "java/lang/Object"
-                | "java/lang/CharSequence"
-                | "java/io/Serializable"
-                | "java/lang/Comparable"
-        ),
-        (Value::Class(_), Type::Object(name)) => matches!(
-            name.as_str(),
-            "java/lang/Class"
-                | "java/lang/Object"
-                | "java/io/Serializable"
-                | "java/lang/reflect/Type"
-                | "java/lang/reflect/GenericDeclaration"
-                | "java/lang/reflect/AnnotatedElement"
-        ),
-        (Value::Array(array), Type::Array(element)) => array.kind().matches_type(element),
-        (Value::Array(_), Type::Object(name)) => matches!(
-            name.as_str(),
-            "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
-        ),
-        (Value::Object(object), Type::Object(name)) => match name.as_str() {
-            "java/lang/String" => object.kind() == ObjectKind::String,
-            "java/lang/Class" => object.kind() == ObjectKind::Class,
-            _ => true,
+        (Value::String(_), Type::Object(name)) => string_fits_class(name),
+        (Value::Class(_), Type::Object(name)) => class_fits_class(name),
+        (Value::Array(array), Type::Array(element)) => array.matches_type(element),
+        (Value::Array(_), Type::Object(name)) => array_fits_class(name),
+        (Value::Object(object), Type::Object(name)) => match object.kind() {
+            ObjectKind::String => string_fits_class(name),
+            ObjectKind::Class => class_fits_class(name),
+            ObjectKind::Array(_) => array_fits_class(name),
+            ObjectKind::Object => name == "java/lang/Object" || object.is_instance_of_name(name),
         },
         (Value::Object(object), Type::Array(element)) => match object.kind() {
-            ObjectKind::Array(kind) => kind.matches_type(element),
+            ObjectKind::Array(_) => JavaArray::from_object(object.clone()).matches_type(element),
             _ => false,
         },
         _ => false,
     }
+}
+
+fn string_fits_class(name: &str) -> bool {
+    matches!(
+        name,
+        "java/lang/String"
+            | "java/lang/Object"
+            | "java/lang/CharSequence"
+            | "java/io/Serializable"
+            | "java/lang/Comparable"
+    )
+}
+
+fn class_fits_class(name: &str) -> bool {
+    matches!(
+        name,
+        "java/lang/Class"
+            | "java/lang/Object"
+            | "java/io/Serializable"
+            | "java/lang/reflect/Type"
+            | "java/lang/reflect/GenericDeclaration"
+            | "java/lang/reflect/AnnotatedElement"
+    )
+}
+
+fn array_fits_class(name: &str) -> bool {
+    matches!(
+        name,
+        "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+    )
 }
 
 /// checks that args can be passed to a method with params expected

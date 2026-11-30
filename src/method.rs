@@ -37,7 +37,7 @@ pub enum Output<'env> {
     Long(i64),
     Float(f32),
     Double(f64),
-    /// a non-string, non-class, non-array object, None for null
+    /// an object returned by declared signature; the actual Java object may be a subtype such as a string or array, or 'None' for null.
     Object(Option<Object<'env>>),
     /// a java string, None for null
     String(Option<JavaString<'env>>),
@@ -165,7 +165,7 @@ impl<'class, 'env> Method<'class, 'env> {
                 Type::Array(element) => {
                     let array = object.map(JavaArray::from_object);
                     if let Some(ref arr) = array {
-                        if !arr.kind().matches_type(element) {
+                        if !arr.matches_type(element) {
                             return Err(Error::new(
                                 "method call",
                                 "returned java array has mismatched element type",

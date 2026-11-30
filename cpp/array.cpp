@@ -41,6 +41,41 @@ bool check_object_array(const UsagiObject *array) noexcept {
   return true;
 }
 
+struct ArrayMonitorGuard {
+  JNIEnv *env;
+  jobject obj;
+  bool locked = false;
+
+  ArrayMonitorGuard(JNIEnv *env, jobject obj) : env(env), obj(obj) {
+    if (env && obj) {
+      locked = env->MonitorEnter(obj) == JNI_OK;
+    }
+  }
+
+  ~ArrayMonitorGuard() noexcept {
+    if (locked && env && obj) {
+      try {
+        env->MonitorExit(obj);
+      } catch (...) {
+      }
+    }
+  }
+};
+
+bool object_assignable_to_class(JNIEnv *env, jobject obj, jclass target) {
+  if (!obj) {
+    return true;
+  }
+  jclass target_obj = env->FindClass("java/lang/Object");
+  if (target_obj) {
+    usagi::LocalRefGuard obj_guard{env, target_obj};
+    if (env->IsSameObject(target, target_obj)) {
+      return true;
+    }
+  }
+  return env->IsInstanceOf(obj, target) != JNI_FALSE;
+}
+
 } // namespace
 
 extern "C" {
@@ -154,6 +189,14 @@ UsagiObject *usagi_vm_new_object_array(UsagiVm *vm, size_t length,
             init ? env->NewLocalRef(init->global_ref) : nullptr;
         usagi::LocalRefGuard init_guard{env, local_init};
 
+        if (local_init &&
+            !object_assignable_to_class(
+                env, local_init,
+                static_cast<jclass>(element_class->global_ref))) {
+          usagi::set_error("initial element is not assignable to array element class");
+          return nullptr;
+        }
+
         jobjectArray local = env->NewObjectArray(
             static_cast<jsize>(length),
             static_cast<jclass>(element_class->global_ref), local_init);
@@ -162,7 +205,6 @@ UsagiObject *usagi_vm_new_object_array(UsagiVm *vm, size_t length,
           usagi::set_error("NewObjectArray returned null");
           return nullptr;
         }
-
         usagi::LocalRefGuard guard{env, local};
         UsagiObject *object = usagi::make_object_handle(
             vm->inner, env, local, USAGI_OBJECT_KIND_ARRAY);
@@ -233,13 +275,16 @@ jint usagi_object_array_get(const UsagiObject *array, size_t index,
           return USAGI_ERROR;
         }
 
-        jobject elem = env->GetObjectArrayElement(arr, static_cast<jsize>(index));
+        jobject elem = nullptr;
+        {
+          ArrayMonitorGuard monitor{env, arr};
+          elem = env->GetObjectArrayElement(arr, static_cast<jsize>(index));
+        }
         usagi::LocalRefGuard guard{env, elem};
         if (usagi::take_exception(env)) {
           usagi::set_error("failed to read object array element");
           return USAGI_ERROR;
         }
-
         if (elem) {
           UsagiObject *handle = usagi::make_object_handle(
               array->owner, env, elem, USAGI_OBJECT_KIND_OBJECT);
@@ -288,12 +333,28 @@ jint usagi_object_array_set(UsagiObject *array, size_t index,
             value ? env->NewLocalRef(value->global_ref) : nullptr;
         usagi::LocalRefGuard val_guard{env, local_val};
 
-        env->SetObjectArrayElement(arr, static_cast<jsize>(index), local_val);
+        if (local_val && !array->array_element_class.empty()) {
+          jclass elem_cls = env->FindClass(array->array_element_class.c_str());
+          if (!elem_cls) {
+            usagi::take_exception(env);
+            usagi::set_error("failed to resolve array element class");
+            return USAGI_ERROR;
+          }
+          usagi::LocalRefGuard elem_guard{env, elem_cls};
+          if (!object_assignable_to_class(env, local_val, elem_cls)) {
+            usagi::set_error("element is not assignable to array element class");
+            return USAGI_ERROR;
+          }
+        }
+
+        {
+          ArrayMonitorGuard monitor{env, arr};
+          env->SetObjectArrayElement(arr, static_cast<jsize>(index), local_val);
+        }
         if (usagi::take_exception(env)) {
           usagi::set_error("failed to set object array element");
           return USAGI_ERROR;
         }
-
         usagi::clear_error();
         return USAGI_OK;
       },
@@ -338,6 +399,7 @@ jint usagi_array_get_region(const UsagiObject *array, int element_kind,
         const jsize jstart = static_cast<jsize>(start);
         const jsize jlen = static_cast<jsize>(length);
 
+        ArrayMonitorGuard monitor{env, arr};
         switch (element_kind) {
         case USAGI_ARRAY_KIND_BOOLEAN: {
           auto *dst = static_cast<jboolean *>(buffer);
@@ -430,6 +492,7 @@ jint usagi_array_set_region(UsagiObject *array, int element_kind,
         const jsize jstart = static_cast<jsize>(start);
         const jsize jlen = static_cast<jsize>(length);
 
+        ArrayMonitorGuard monitor{env, arr};
         switch (element_kind) {
         case USAGI_ARRAY_KIND_BOOLEAN:
           env->SetBooleanArrayRegion(static_cast<jbooleanArray>(arr), jstart,

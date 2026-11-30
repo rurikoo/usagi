@@ -18,6 +18,7 @@ struct UsagiObject {
   jobject global_ref = nullptr;
   UsagiObjectKind kind = USAGI_OBJECT_KIND_OBJECT;
   UsagiArrayKind array_kind = USAGI_ARRAY_KIND_NONE;
+  std::string array_element_class;
 };
 
 namespace usagi {

@@ -71,6 +71,20 @@ impl<'env> Class<'env> {
     {
         let signature = Signature::parse(signature)?;
 
+        let slots: usize = signature
+            .args()
+            .iter()
+            .map(|ty| match ty {
+                crate::sig::Type::Long | crate::sig::Type::Double => 2,
+                _ => 1,
+            })
+            .sum();
+        if slots > 255 {
+            return Err(Error::new(
+                "method registration",
+                "method descriptor exceeds 255 parameter slots",
+            ));
+        }
         if name.is_empty() || name.contains('\0') {
             return Err(Error::new(
                 "method registration",
@@ -219,6 +233,27 @@ mod tests {
             class
                 .register_static_method("c", "()Ljava/lang/String;", null_handler)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_descriptors_exceeding_255_parameter_slots() {
+        let vm = Vm::new().unwrap();
+        let env = vm.env().unwrap();
+        let class = env.define_class("usagi/SlotLimit").unwrap();
+
+        let ok_sig = format!("({}I)V", "J".repeat(127));
+        assert!(
+            class
+                .register_static_method("ok", &ok_sig, |_, _| Ok(Value::Void))
+                .is_ok()
+        );
+
+        let too_many_sig = format!("({})V", "J".repeat(128));
+        assert!(
+            class
+                .register_static_method("tooMany", &too_many_sig, |_, _| Ok(Value::Void))
+                .is_err()
         );
     }
 }

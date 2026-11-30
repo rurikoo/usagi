@@ -86,6 +86,12 @@ unsafe extern "C" {
 
     pub fn usagi_object_kind(object: *const UsagiObject) -> c_int;
     pub fn usagi_object_array_kind(object: *const UsagiObject) -> c_int;
+    pub fn usagi_object_array_element_class(object: *const UsagiObject) -> *const c_char;
+    pub fn usagi_object_is_instance_of_name(
+        object: *const UsagiObject,
+        class_name: *const c_char,
+        out_is_instance: *mut c_int,
+    ) -> Jint;
     pub fn usagi_object_jobject(object: *const UsagiObject) -> jobject;
     pub fn usagi_object_to_local_ref(env: *mut JNIEnv, object: *const UsagiObject) -> jobject;
     pub fn usagi_wrap_jobject(

@@ -251,6 +251,51 @@ impl<'env> JavaArray<'env> {
         }
     }
 
+    pub(crate) fn matches_type(&self, element: &Type) -> bool {
+        if !self.kind().matches_type(element) {
+            return false;
+        }
+        if self.kind() != ArrayKind::Object {
+            return true;
+        }
+        let Some(actual) = self.object.array_element_class() else {
+            return true;
+        };
+        match element {
+            Type::Object(expected) => match actual {
+                "java/lang/String" => matches!(
+                    expected.as_str(),
+                    "java/lang/String"
+                        | "java/lang/Object"
+                        | "java/lang/CharSequence"
+                        | "java/io/Serializable"
+                        | "java/lang/Comparable"
+                ),
+                "java/lang/Class" => matches!(
+                    expected.as_str(),
+                    "java/lang/Class"
+                        | "java/lang/Object"
+                        | "java/io/Serializable"
+                        | "java/lang/reflect/Type"
+                        | "java/lang/reflect/GenericDeclaration"
+                        | "java/lang/reflect/AnnotatedElement"
+                ),
+                "java/lang/Object" => expected == "java/lang/Object",
+                _ => expected == "java/lang/Object" || expected == actual,
+            },
+            Type::Array(_) => {
+                let Ok(parsed_actual) = Type::parse(actual) else {
+                    return false;
+                };
+                match parsed_actual {
+                    Type::Array(inner) => *inner == *element,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn len(&self) -> Result<usize, Error> {
         let mut length = 0usize;
         let status = unsafe { ffi::usagi_array_length(self.object.raw().as_ptr(), &mut length) };

@@ -1,4 +1,11 @@
-use std::{fmt, marker::PhantomData, ptr::NonNull, rc::Rc, sync::Arc};
+use std::{
+    ffi::{CStr, CString},
+    fmt,
+    marker::PhantomData,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
+};
 
 use crate::{
     array::{ArrayKind, JavaArray},
@@ -7,7 +14,7 @@ use crate::{
     error::Error,
     ffi,
     string::JavaString,
-    vm::{Vm, VmInner},
+    vm::{Vm, VmInner, encode_modified_utf8},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +29,7 @@ pub(crate) struct OwnedObject {
     pub(crate) raw: NonNull<ffi::UsagiObject>,
     pub(crate) vm: Arc<VmInner>,
     pub(crate) kind: ObjectKind,
+    pub(crate) array_element_class: Option<String>,
 }
 
 unsafe impl Send for OwnedObject {}
@@ -68,9 +76,28 @@ impl<'env> Object<'env> {
             }
             _ => ObjectKind::Object,
         };
+        let array_element_class = if matches!(kind, ObjectKind::Array(ArrayKind::Object)) {
+            let ptr = unsafe { ffi::usagi_object_array_element_class(raw.as_ptr()) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(
+                    unsafe { CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
+        } else {
+            None
+        };
 
         Ok(Self {
-            inner: Arc::new(OwnedObject { raw, vm, kind }),
+            inner: Arc::new(OwnedObject {
+                raw,
+                vm,
+                kind,
+                array_element_class,
+            }),
             _marker: PhantomData,
         })
     }
@@ -88,6 +115,29 @@ impl<'env> Object<'env> {
 
     pub(crate) fn kind(&self) -> ObjectKind {
         self.inner.kind
+    }
+
+    pub(crate) fn array_element_class(&self) -> Option<&str> {
+        self.inner.array_element_class.as_deref()
+    }
+
+    pub(crate) fn is_instance_of_name(&self, class_name: &str) -> bool {
+        if class_name.contains('\0') {
+            return false;
+        }
+        let name = encode_modified_utf8(class_name);
+        let Ok(cname) = CString::from_vec_with_nul(name) else {
+            return false;
+        };
+        let mut out = 0;
+        let status = unsafe {
+            ffi::usagi_object_is_instance_of_name(
+                self.raw().as_ptr().cast_const(),
+                cname.as_ptr(),
+                &mut out,
+            )
+        };
+        status == ffi::USAGI_OK && out != 0
     }
 
     pub(crate) fn vm_inner(&self) -> &Arc<VmInner> {

@@ -258,3 +258,65 @@ fn multi_threaded_calls_via_attach_guard() {
         handle.join().unwrap();
     }
 }
+
+#[test]
+fn reentrant_replacement_and_error_isolation_work() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+    let class = env.define_class("usagi/ReentrantReplace").unwrap();
+    let class_global = class.to_global();
+
+    class
+        .register_static_method("selfReplace", "()I", move |env, _| {
+            let cls = class_global.as_class(env)?;
+            cls.register_static_method("selfReplace", "()I", |_, _| Ok(Value::Int(99)))?;
+            Ok(Value::Int(42))
+        })
+        .unwrap();
+
+    let m = class.static_method("selfReplace", "()I").unwrap();
+    assert!(matches!(m.call(None, &[]).unwrap(), Output::Int(42)));
+    assert!(matches!(m.call(None, &[]).unwrap(), Output::Int(99)));
+}
+
+#[test]
+fn panicking_payload_drop_does_not_abort_in_trampoline_or_drop_holder() {
+    struct EvilPayload;
+    impl Drop for EvilPayload {
+        fn drop(&mut self) {
+            panic!("payload drop panic");
+        }
+    }
+
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+    let class = env.define_class("usagi/DoublePanic").unwrap();
+
+    class
+        .register_static_method("explode", "()I", |_, _| -> Result<Value<'_>, Error> {
+            std::panic::panic_any(EvilPayload);
+        })
+        .unwrap();
+
+    let explode = class.static_method("explode", "()I").unwrap();
+    assert!(explode.call(None, &[]).is_err());
+
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            std::panic::panic_any(EvilPayload);
+        }
+    }
+    let bomb = Bomb;
+    class
+        .register_static_method("replace", "()I", move |_, _| {
+            let _ = &bomb;
+            Ok(Value::Int(1))
+        })
+        .unwrap();
+    class
+        .register_static_method("replace", "()I", |_, _| Ok(Value::Int(2)))
+        .unwrap();
+    let replace = class.static_method("replace", "()I").unwrap();
+    assert!(matches!(replace.call(None, &[]).unwrap(), Output::Int(2)));
+}

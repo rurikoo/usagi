@@ -30,11 +30,6 @@ target_include_directories(usagi_bridge
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-find_package(JNI QUIET)
-if(JNI_FOUND)
-    target_include_directories(usagi_bridge PRIVATE ${JNI_INCLUDE_DIRS})
-endif()
-
 target_link_libraries(usagi_bridge
     PUBLIC jnivm
 )

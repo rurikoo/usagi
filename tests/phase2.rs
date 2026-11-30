@@ -371,3 +371,112 @@ fn direct_byte_buffers_roundtrip_through_rust_and_jni() {
     // Null address is rejected
     assert!(unsafe { env.new_direct_byte_buffer(std::ptr::null_mut(), 4) }.is_err());
 }
+
+#[test]
+fn incompatible_object_array_store_and_init_fail() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+
+    let str_cls = env.find_class("java/lang/String").unwrap();
+    let obj_cls = env.find_class("java/lang/Object").unwrap();
+    let arr_cls = env.find_class("[Ljava/lang/String;").unwrap();
+
+    // String[] initializer rejects a Class object
+    assert!(
+        env.new_object_array(2, &str_cls, Some(obj_cls.as_object()))
+            .is_err()
+    );
+
+    let initial = env.new_string("keep").unwrap();
+    let arr = env
+        .new_object_array(1, &str_cls, Some(initial.as_object()))
+        .unwrap();
+
+    // String[] store rejects a Class object and leaves existing element intact
+    assert!(
+        arr.set_object_element(0, Some(arr_cls.as_object()))
+            .is_err()
+    );
+    let retained = arr.get_object_element(0).unwrap().unwrap();
+    assert_eq!(
+        retained.into_string().unwrap().to_string_lossy().unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn reference_array_type_checks_reject_mismatched_elements() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+
+    let cls = env.define_class("usagi/ArrayTypeCheck").unwrap();
+    cls.register_static_method("takeStrings", "([Ljava/lang/String;)V", |_, _| {
+        Ok(Value::Void)
+    })
+    .unwrap();
+    cls.register_static_method("takeObjects", "([Ljava/lang/Object;)V", |_, _| {
+        Ok(Value::Void)
+    })
+    .unwrap();
+    cls.register_static_method("takeChars", "([Ljava/lang/CharSequence;)V", |_, _| {
+        Ok(Value::Void)
+    })
+    .unwrap();
+    cls.register_static_method("takeByteBuffers", "(Ljava/nio/ByteBuffer;)V", |_, _| {
+        Ok(Value::Void)
+    })
+    .unwrap();
+
+    let take_strings = cls
+        .static_method("takeStrings", "([Ljava/lang/String;)V")
+        .unwrap();
+    let take_objects = cls
+        .static_method("takeObjects", "([Ljava/lang/Object;)V")
+        .unwrap();
+    let take_chars = cls
+        .static_method("takeChars", "([Ljava/lang/CharSequence;)V")
+        .unwrap();
+    let take_bb = cls
+        .static_method("takeByteBuffers", "(Ljava/nio/ByteBuffer;)V")
+        .unwrap();
+
+    let str_cls = env.find_class("java/lang/String").unwrap();
+    let bb_cls = env.find_class("java/nio/ByteBuffer").unwrap();
+    let str_arr = env.new_object_array(1, &str_cls, None).unwrap();
+    let bb_arr = env.new_object_array(1, &bb_cls, None).unwrap();
+    let int_arr = env.new_primitive_array::<i32>(1).unwrap();
+
+    assert!(
+        take_strings
+            .call(None, &[Value::Array(str_arr.clone())])
+            .is_ok()
+    );
+    assert!(
+        take_objects
+            .call(None, &[Value::Array(str_arr.clone())])
+            .is_ok()
+    );
+    assert!(take_chars.call(None, &[Value::Array(str_arr)]).is_ok());
+    assert!(take_strings.call(None, &[Value::Array(bb_arr)]).is_err());
+    assert!(take_objects.call(None, &[Value::Array(int_arr)]).is_err());
+
+    // Generic Value::Object wrapping a String is rejected for ByteBuffer parameter
+    let text_obj = env.new_string("not a buffer").unwrap().as_object().clone();
+    assert!(take_bb.call(None, &[Value::Object(text_obj)]).is_err());
+}
+
+#[test]
+fn nested_attach_guards_keep_thread_attached_when_first_drops() {
+    let vm = Arc::new(Vm::new().unwrap());
+    let vm_worker = Arc::clone(&vm);
+
+    std::thread::spawn(move || {
+        let first = vm_worker.attach_current_thread().unwrap();
+        let second = vm_worker.attach_current_thread().unwrap();
+        drop(first);
+        let text = second.new_string("still attached").unwrap();
+        assert_eq!(text.to_string_lossy().unwrap(), "still attached");
+    })
+    .join()
+    .unwrap();
+}

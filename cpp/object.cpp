@@ -57,6 +57,7 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
 
   UsagiObjectKind actual_kind = USAGI_OBJECT_KIND_OBJECT;
   UsagiArrayKind array_kind = USAGI_ARRAY_KIND_NONE;
+  std::string array_element_class;
 
   if (dynamic_cast<jnivm::Class *>(unpacked.get())) {
     actual_kind = USAGI_OBJECT_KIND_CLASS;
@@ -65,6 +66,17 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
   } else if (dynamic_cast<jnivm::impl::Array<void> *>(unpacked.get())) {
     actual_kind = USAGI_OBJECT_KIND_ARRAY;
     array_kind = detect_array_kind(unpacked.get());
+    if (array_kind == USAGI_ARRAY_KIND_OBJECT) {
+      if (auto arr_cls = unpacked->clazz.lock()) {
+        const std::string &name = arr_cls->nativeprefix;
+        if (name.size() >= 3 && name[0] == '[' && name[1] == 'L' &&
+            name.back() == ';') {
+          array_element_class = name.substr(2, name.size() - 3);
+        } else if (name.size() >= 2 && name[0] == '[') {
+          array_element_class = name.substr(1);
+        }
+      }
+    }
   }
 
   if (expected_kind == USAGI_OBJECT_KIND_CLASS &&
@@ -96,6 +108,7 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
   handle->global_ref = global_ref;
   handle->kind = actual_kind;
   handle->array_kind = array_kind;
+  handle->array_element_class = std::move(array_element_class);
   return handle.release();
 }
 
@@ -194,6 +207,45 @@ int usagi_object_kind(const UsagiObject *object) {
 
 int usagi_object_array_kind(const UsagiObject *object) {
   return object ? static_cast<int>(object->array_kind) : USAGI_ARRAY_KIND_NONE;
+}
+
+const char *usagi_object_array_element_class(const UsagiObject *object) {
+  if (!object || object->array_element_class.empty()) {
+    return nullptr;
+  }
+  return object->array_element_class.c_str();
+}
+
+jint usagi_object_is_instance_of_name(const UsagiObject *object,
+                                      const char *class_name,
+                                      int *out_is_instance) {
+  if (out_is_instance) {
+    *out_is_instance = 0;
+  }
+  return usagi::catch_to_status(
+      [&]() -> jint {
+        if (!usagi::valid_object(object) || !class_name ||
+            class_name[0] == '\0' || !out_is_instance) {
+          usagi::set_error("invalid object, class name, or output pointer");
+          return USAGI_ERROR;
+        }
+        JNIEnv *env = usagi::current_env(object->owner);
+        if (!env) {
+          return USAGI_ERROR;
+        }
+        jclass target = env->FindClass(class_name);
+        if (!target) {
+          usagi::take_exception(env);
+          usagi::set_error("FindClass returned null");
+          return USAGI_ERROR;
+        }
+        usagi::LocalRefGuard target_guard{env, target};
+        *out_is_instance =
+            env->IsInstanceOf(object->global_ref, target) ? 1 : 0;
+        usagi::clear_error();
+        return USAGI_OK;
+      },
+      "unexpected exception checking Java object class");
 }
 
 jobject usagi_object_jobject(const UsagiObject *object) {

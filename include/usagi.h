@@ -67,6 +67,10 @@ void usagi_object_destroy(UsagiObject *object);
 
 int usagi_object_kind(const UsagiObject *object);
 int usagi_object_array_kind(const UsagiObject *object);
+const char *usagi_object_array_element_class(const UsagiObject *object);
+jint usagi_object_is_instance_of_name(const UsagiObject *object,
+                                      const char *class_name,
+                                      int *out_is_instance);
 jobject usagi_object_jobject(const UsagiObject *object);
 jobject usagi_object_to_local_ref(JNIEnv *env, const UsagiObject *object);
 UsagiObject *usagi_wrap_jobject(UsagiVm *vm, JNIEnv *env, jobject ref,

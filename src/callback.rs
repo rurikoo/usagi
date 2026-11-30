@@ -83,18 +83,27 @@ pub(crate) unsafe extern "C" fn trampoline(
     match result {
         Ok(Ok(())) => ffi::USAGI_OK,
         Ok(Err(error)) => fail(error),
-        Err(payload) => fail(Error::new(
-            "callback panic",
-            panic_message(payload.as_ref()),
-        )),
+        Err(payload) => {
+            let message = panic_message(payload.as_ref());
+            drop_panic_payload(payload);
+            fail(Error::new("callback panic", message))
+        }
     }
 }
 
 pub(crate) unsafe extern "C" fn drop_holder(user_data: *mut c_void) {
     if !user_data.is_null() {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
             drop(unsafe { Box::from_raw(user_data.cast::<Holder>()) });
-        }));
+        })) {
+            drop_panic_payload(payload);
+        }
+    }
+}
+
+fn drop_panic_payload(payload: Box<dyn Any + Send>) {
+    if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(second);
     }
 }
 
@@ -157,7 +166,7 @@ unsafe fn read_arg<'vm>(
                 "failed to wrap java array argument",
             )?;
             let array = JavaArray::from_object(object);
-            if !array.kind().matches_type(element) {
+            if !array.matches_type(element) {
                 return Err(Error::new(
                     "callback argument",
                     "java array argument has mismatched element type",

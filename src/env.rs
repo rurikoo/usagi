@@ -1,4 +1,7 @@
-use std::{ffi::c_void, marker::PhantomData, ops::Deref, ptr::NonNull, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell, collections::HashMap, ffi::c_void, marker::PhantomData, ops::Deref,
+    ptr::NonNull, rc::Rc, sync::Arc,
+};
 
 use crate::{
     RawJNIEnv,
@@ -159,8 +162,14 @@ impl<'vm> Env<'vm> {
         Ok(JavaArray::from_object(object))
     }
 
-    /// wraps a raw memory region as a java.nio.ByteBuffer via NewDirectByteBuffer (missing safety doc for now)
-    #[allow(clippy::missing_safety_doc)]
+    /// wraps a raw memory region as a java.nio.ByteBuffer via NewDirectByteBuffer.
+    ///
+    /// # Safety
+    ///
+    /// 'address' must remain valid for reads and writes across 'capacity' bytes until the returned
+    /// 'Object and every 'GlobalRef' or Java reference derived from it are no longer used through
+    /// 'get_direct_buffer_address' or native JNI callers, and callers must synchronize concurrent
+    /// or aliasing accesses to the backing region.
     pub unsafe fn new_direct_byte_buffer(
         &self,
         address: *mut u8,
@@ -234,12 +243,27 @@ impl<'vm> Env<'vm> {
 /// guard for a thread attached via Vm::attach_current_thread.
 pub struct AttachGuard<'vm> {
     env: Env<'vm>,
-    attached: bool,
+    owns_attach: bool,
+}
+
+thread_local! {
+    static ATTACH_DEPTH: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
 }
 
 impl<'vm> AttachGuard<'vm> {
     pub(crate) fn new(env: Env<'vm>, attached: bool) -> Self {
-        Self { env, attached }
+        let vm_key = env.vm.raw_ptr() as usize;
+        let owns_attach = ATTACH_DEPTH.with(|depths| {
+            let mut map = depths.borrow_mut();
+            let depth = map.get(&vm_key).copied().unwrap_or(0);
+            if depth == 0 && !attached {
+                false
+            } else {
+                map.insert(vm_key, depth + 1);
+                true
+            }
+        });
+        Self { env, owns_attach }
     }
 
     pub fn env(&self) -> &Env<'vm> {
@@ -257,8 +281,24 @@ impl<'vm> Deref for AttachGuard<'vm> {
 
 impl Drop for AttachGuard<'_> {
     fn drop(&mut self) {
-        if self.attached {
-            let _ = unsafe { ffi::usagi_vm_detach_current_thread(self.env.vm.raw_ptr()) };
+        if self.owns_attach {
+            let vm_key = self.env.vm.raw_ptr() as usize;
+            let should_detach = ATTACH_DEPTH.with(|depths| {
+                let mut map = depths.borrow_mut();
+                let Some(depth) = map.get_mut(&vm_key) else {
+                    return false;
+                };
+                *depth -= 1;
+                if *depth == 0 {
+                    map.remove(&vm_key);
+                    true
+                } else {
+                    false
+                }
+            });
+            if should_detach {
+                let _ = unsafe { ffi::usagi_vm_detach_current_thread(self.env.vm.raw_ptr()) };
+            }
         }
     }
 }
