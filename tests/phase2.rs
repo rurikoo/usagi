@@ -480,3 +480,22 @@ fn nested_attach_guards_keep_thread_attached_when_first_drops() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn nested_int_arrays_match_expected_dimensions() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+
+    let cls = env.define_class("usagi/NestedArrays").unwrap();
+    cls.register_static_method("take2D", "([[I)V", |_, _| Ok(Value::Void))
+        .unwrap();
+    let take_2d = cls.static_method("take2D", "([[I)V").unwrap();
+
+    let int_arr_cls = env.find_class("[I").unwrap();
+    let arr_2d = env.new_object_array(1, &int_arr_cls, None).unwrap();
+    let int_2d_cls = env.find_class("[[I").unwrap();
+    let arr_3d = env.new_object_array(1, &int_2d_cls, None).unwrap();
+
+    assert!(take_2d.call(None, &[Value::Array(arr_2d)]).is_ok());
+    assert!(take_2d.call(None, &[Value::Array(arr_3d)]).is_err());
+}

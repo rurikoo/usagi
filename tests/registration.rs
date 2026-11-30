@@ -2,7 +2,7 @@ use std::{
     ffi::CString,
     sync::{
         Arc,
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicI32, AtomicUsize, Ordering},
     },
 };
 
@@ -277,6 +277,38 @@ fn reentrant_replacement_and_error_isolation_work() {
     let m = class.static_method("selfReplace", "()I").unwrap();
     assert!(matches!(m.call(None, &[]).unwrap(), Output::Int(42)));
     assert!(matches!(m.call(None, &[]).unwrap(), Output::Int(99)));
+}
+
+#[test]
+fn replaced_callback_capturing_global_ref_allows_vm_drop() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    struct DropSpy(Arc<AtomicUsize>);
+    impl Drop for DropSpy {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    {
+        let vm = Vm::new().unwrap();
+        let env = vm.env().unwrap();
+        let class = env.define_class("usagi/RetireDrop").unwrap();
+        let global = class.to_global();
+        let spy = DropSpy(Arc::clone(&drops));
+
+        class
+            .register_static_method("f", "()I", move |_, _| {
+                let _ = (&global, &spy);
+                Ok(Value::Int(1))
+            })
+            .unwrap();
+        class
+            .register_static_method("f", "()I", |_, _| Ok(Value::Int(2)))
+            .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]

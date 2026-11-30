@@ -281,16 +281,17 @@ impl<'env> JavaArray<'env> {
                         | "java/lang/reflect/AnnotatedElement"
                 ),
                 "java/lang/Object" => expected == "java/lang/Object",
-                _ => expected == "java/lang/Object" || expected == actual,
+                _ => {
+                    expected == "java/lang/Object"
+                        || expected == actual
+                        || self.object.is_class_assignable(actual, expected)
+                }
             },
             Type::Array(_) => {
                 let Ok(parsed_actual) = Type::parse(actual) else {
                     return false;
                 };
-                match parsed_actual {
-                    Type::Array(inner) => *inner == *element,
-                    _ => false,
-                }
+                parsed_actual == *element
             }
             _ => false,
         }

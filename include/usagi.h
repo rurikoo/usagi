@@ -71,6 +71,10 @@ const char *usagi_object_array_element_class(const UsagiObject *object);
 jint usagi_object_is_instance_of_name(const UsagiObject *object,
                                       const char *class_name,
                                       int *out_is_instance);
+jint usagi_class_is_assignable_from_names(const UsagiObject *object,
+                                          const char *sub_class_name,
+                                          const char *super_class_name,
+                                          int *out_is_assignable);
 jobject usagi_object_jobject(const UsagiObject *object);
 jobject usagi_object_to_local_ref(JNIEnv *env, const UsagiObject *object);
 UsagiObject *usagi_wrap_jobject(UsagiVm *vm, JNIEnv *env, jobject ref,

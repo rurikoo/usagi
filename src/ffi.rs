@@ -92,6 +92,12 @@ unsafe extern "C" {
         class_name: *const c_char,
         out_is_instance: *mut c_int,
     ) -> Jint;
+    pub fn usagi_class_is_assignable_from_names(
+        object: *const UsagiObject,
+        sub_class_name: *const c_char,
+        super_class_name: *const c_char,
+        out_is_assignable: *mut c_int,
+    ) -> Jint;
     pub fn usagi_object_jobject(object: *const UsagiObject) -> jobject;
     pub fn usagi_object_to_local_ref(env: *mut JNIEnv, object: *const UsagiObject) -> jobject;
     pub fn usagi_wrap_jobject(

@@ -248,6 +248,46 @@ jint usagi_object_is_instance_of_name(const UsagiObject *object,
       "unexpected exception checking Java object class");
 }
 
+jint usagi_class_is_assignable_from_names(const UsagiObject *object,
+                                          const char *sub_class_name,
+                                          const char *super_class_name,
+                                          int *out_is_assignable) {
+  if (out_is_assignable) {
+    *out_is_assignable = 0;
+  }
+  return usagi::catch_to_status(
+      [&]() -> jint {
+        if (!usagi::valid_object(object) || !sub_class_name ||
+            sub_class_name[0] == '\0' || !super_class_name ||
+            super_class_name[0] == '\0' || !out_is_assignable) {
+          usagi::set_error("invalid object, class name, or output pointer");
+          return USAGI_ERROR;
+        }
+        JNIEnv *env = usagi::current_env(object->owner);
+        if (!env) {
+          return USAGI_ERROR;
+        }
+        jclass sub = env->FindClass(sub_class_name);
+        if (!sub) {
+          usagi::take_exception(env);
+          usagi::set_error("FindClass returned null");
+          return USAGI_ERROR;
+        }
+        usagi::LocalRefGuard sub_guard{env, sub};
+        jclass sup = env->FindClass(super_class_name);
+        if (!sup) {
+          usagi::take_exception(env);
+          usagi::set_error("FindClass returned null");
+          return USAGI_ERROR;
+        }
+        usagi::LocalRefGuard sup_guard{env, sup};
+        *out_is_assignable = env->IsAssignableFrom(sub, sup) ? 1 : 0;
+        usagi::clear_error();
+        return USAGI_OK;
+      },
+      "unexpected exception checking class assignability");
+}
+
 jobject usagi_object_jobject(const UsagiObject *object) {
   return object ? object->global_ref : nullptr;
 }

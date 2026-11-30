@@ -1,8 +1,11 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -112,6 +115,9 @@ public:
     }
   }
 
+  bool is_busy() const noexcept {
+    return active_calls_.load(std::memory_order_acquire) != 0;
+  }
 #define USAGI_DEFINE_INVOKE(type)                                              \
   type StaticInvoke(jnivm::ENV *jenv, jnivm::Class *, const jvalue *values,    \
                     jnivm::impl::MethodHandleBase<type>) override {            \
@@ -149,8 +155,17 @@ private:
     }
   }
 
+  struct ActiveCallGuard {
+    UsagiMethodHandle *self;
+    explicit ActiveCallGuard(UsagiMethodHandle *s) noexcept : self(s) {
+      self->active_calls_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ActiveCallGuard() noexcept;
+  };
+
   template <class T>
   T invoke(jnivm::ENV *jenv, bool called_static, const jvalue *values) {
+    ActiveCallGuard active_call{this};
     if (called_static != is_static_) {
       usagi::set_error(is_static_
                            ? "static method invoked as an instance method"
@@ -190,13 +205,51 @@ private:
   void *user_data_;
   UsagiMethodCallback callback_;
   UsagiMethodDrop drop_;
+  std::atomic<size_t> active_calls_{0};
 };
 
-struct RetiredHandle : public jnivm::Object {
-  std::shared_ptr<jnivm::MethodHandle> handle;
-  explicit RetiredHandle(std::shared_ptr<jnivm::MethodHandle> h)
-      : handle(std::move(h)) {}
-};
+std::mutex retired_handles_mtx;
+std::vector<std::shared_ptr<UsagiMethodHandle>> retired_handles;
+
+void reap_retired_handles(UsagiMethodHandle *exclude = nullptr) {
+  std::vector<std::shared_ptr<UsagiMethodHandle>> to_drop;
+  {
+    std::lock_guard<std::mutex> lock(retired_handles_mtx);
+    auto it = retired_handles.begin();
+    while (it != retired_handles.end()) {
+      if (it->get() != exclude && !(*it)->is_busy()) {
+        to_drop.push_back(std::move(*it));
+        it = retired_handles.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+}
+
+UsagiMethodHandle::ActiveCallGuard::~ActiveCallGuard() noexcept {
+  const bool last =
+      self->active_calls_.fetch_sub(1, std::memory_order_acq_rel) == 1;
+  if (last) {
+    reap_retired_handles();
+  }
+}
+
+void retire_handle(std::shared_ptr<jnivm::MethodHandle> old_handle) {
+  std::vector<std::shared_ptr<UsagiMethodHandle>> to_drop;
+  {
+    std::lock_guard<std::mutex> lock(retired_handles_mtx);
+    if (auto typed = std::dynamic_pointer_cast<UsagiMethodHandle>(
+            std::move(old_handle))) {
+      if (typed->is_busy()) {
+        retired_handles.push_back(std::move(typed));
+      } else {
+        to_drop.push_back(std::move(typed));
+      }
+    }
+  }
+  reap_retired_handles();
+}
 
 struct CallbackOwner {
   void *data;
@@ -269,31 +322,31 @@ jint usagi_class_register_method(UsagiObject *class_object, const char *name,
         method->signature = signature;
         method->_static = is_static != 0;
         method->native = nullptr;
-        method->nativehandle = std::make_shared<UsagiMethodHandle>(
+        auto new_handle = std::make_shared<UsagiMethodHandle>(
             method->_static, return_kind, user_data, callback, drop);
+        method->nativehandle = new_handle;
         owner.release();
 
-        std::lock_guard<std::mutex> lock(cl->mtx);
-        auto existing = std::find_if(
-            cl->methods.begin(), cl->methods.end(),
-            [&method](const std::shared_ptr<jnivm::Method> &candidate) {
-              return candidate->_static == method->_static &&
-                     candidate->name == method->name &&
-                     candidate->signature == method->signature;
-            });
+        std::shared_ptr<jnivm::MethodHandle> old_handle;
+        {
+          std::lock_guard<std::mutex> lock(cl->mtx);
+          auto existing = std::find_if(
+              cl->methods.begin(), cl->methods.end(),
+              [&method](const std::shared_ptr<jnivm::Method> &candidate) {
+                return candidate->_static == method->_static &&
+                       candidate->name == method->name &&
+                       candidate->signature == method->signature;
+              });
 
-        if (existing != cl->methods.end()) {
-          if ((*existing)->nativehandle) {
-            auto retired = std::make_shared<RetiredHandle>(
-                std::move((*existing)->nativehandle));
-            std::lock_guard<std::mutex> vm_lock(class_object->owner->mtx);
-            class_object->owner->globals.push_back(std::move(retired));
+          if (existing != cl->methods.end()) {
+            old_handle = std::move((*existing)->nativehandle);
+            (*existing)->nativehandle = method->nativehandle;
+            (*existing)->native = nullptr;
+          } else {
+            cl->methods.push_back(method);
           }
-          (*existing)->nativehandle = method->nativehandle;
-          (*existing)->native = nullptr;
-        } else {
-          cl->methods.push_back(method);
         }
+        retire_handle(std::move(old_handle));
         usagi::clear_error();
         return USAGI_OK;
       },

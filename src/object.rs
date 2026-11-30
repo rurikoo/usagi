@@ -140,6 +140,28 @@ impl<'env> Object<'env> {
         status == ffi::USAGI_OK && out != 0
     }
 
+    pub(crate) fn is_class_assignable(&self, sub_class: &str, super_class: &str) -> bool {
+        if sub_class.contains('\0') || super_class.contains('\0') {
+            return false;
+        }
+        let Ok(sub) = CString::from_vec_with_nul(encode_modified_utf8(sub_class)) else {
+            return false;
+        };
+        let Ok(sup) = CString::from_vec_with_nul(encode_modified_utf8(super_class)) else {
+            return false;
+        };
+        let mut out = 0;
+        let status = unsafe {
+            ffi::usagi_class_is_assignable_from_names(
+                self.raw().as_ptr().cast_const(),
+                sub.as_ptr(),
+                sup.as_ptr(),
+                &mut out,
+            )
+        };
+        status == ffi::USAGI_OK && out != 0
+    }
+
     pub(crate) fn vm_inner(&self) -> &Arc<VmInner> {
         &self.inner.vm
     }
