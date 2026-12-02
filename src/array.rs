@@ -261,39 +261,67 @@ impl<'env> JavaArray<'env> {
         let Some(actual) = self.object.array_element_class() else {
             return true;
         };
-        match element {
-            Type::Object(expected) => match actual {
-                "java/lang/String" => matches!(
-                    expected.as_str(),
-                    "java/lang/String"
-                        | "java/lang/Object"
-                        | "java/lang/CharSequence"
-                        | "java/io/Serializable"
-                        | "java/lang/Comparable"
-                ),
-                "java/lang/Class" => matches!(
-                    expected.as_str(),
-                    "java/lang/Class"
-                        | "java/lang/Object"
-                        | "java/io/Serializable"
-                        | "java/lang/reflect/Type"
-                        | "java/lang/reflect/GenericDeclaration"
-                        | "java/lang/reflect/AnnotatedElement"
-                ),
-                "java/lang/Object" => expected == "java/lang/Object",
-                _ => {
-                    expected == "java/lang/Object"
-                        || expected == actual
-                        || self.object.is_class_assignable(actual, expected)
-                }
-            },
-            Type::Array(_) => {
-                let Ok(parsed_actual) = Type::parse(actual) else {
+        self.element_class_matches(actual, element)
+    }
+
+    fn element_class_matches(&self, actual: &str, expected: &Type) -> bool {
+        match expected {
+            Type::Object(expected_name) => self.object_class_matches(actual, expected_name),
+            Type::Array(expected_inner) => {
+                let Ok(Type::Array(actual_inner)) = Type::parse(actual) else {
                     return false;
                 };
-                parsed_actual == *element
+                match (actual_inner.as_ref(), expected_inner.as_ref()) {
+                    (Type::Object(sub), Type::Object(sup)) => self.object_class_matches(sub, sup),
+                    (Type::Array(_), Type::Object(sup)) => {
+                        matches!(
+                            sup.as_str(),
+                            "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+                        )
+                    }
+                    (Type::Array(_), Type::Array(_)) => {
+                        if let Some(sub_desc) = actual.strip_prefix('[') {
+                            self.element_class_matches(sub_desc, expected_inner)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => *actual_inner == **expected_inner,
+                }
             }
             _ => false,
+        }
+    }
+
+    fn object_class_matches(&self, actual: &str, expected: &str) -> bool {
+        match actual {
+            "java/lang/String" => matches!(
+                expected,
+                "java/lang/String"
+                    | "java/lang/Object"
+                    | "java/lang/CharSequence"
+                    | "java/io/Serializable"
+                    | "java/lang/Comparable"
+            ),
+            "java/lang/Class" => matches!(
+                expected,
+                "java/lang/Class"
+                    | "java/lang/Object"
+                    | "java/io/Serializable"
+                    | "java/lang/reflect/Type"
+                    | "java/lang/reflect/GenericDeclaration"
+                    | "java/lang/reflect/AnnotatedElement"
+            ),
+            "java/lang/Object" => expected == "java/lang/Object",
+            _ if actual.starts_with('[') => matches!(
+                expected,
+                "java/lang/Cloneable" | "java/io/Serializable" | "java/lang/Object"
+            ),
+            _ => {
+                expected == "java/lang/Object"
+                    || expected == actual
+                    || self.object.is_class_assignable(actual, expected)
+            }
         }
     }
 

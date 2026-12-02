@@ -24,6 +24,18 @@ impl Drop for VmInner {
 
 pub struct Vm {
     inner: Arc<VmInner>,
+    _owner: Option<Arc<VmOwner>>,
+}
+
+struct VmOwner(Arc<VmInner>);
+
+impl Drop for VmOwner {
+    fn drop(&mut self) {
+        // Only Vm handles (not callback-temporary Vm or GlobalRef) hold VmOwner, so dropping the last Vm clears registered callbacks even if a callback captured a GlobalRef.
+        unsafe {
+            ffi::usagi_vm_shutdown(self.0.raw.as_ptr());
+        }
+    }
 }
 
 impl Vm {
@@ -33,11 +45,12 @@ impl Vm {
         let raw = NonNull::new(raw)
             .ok_or_else(|| Error::from_native("VM creation", "failed to create JNI VM"))?;
 
+        let inner = Arc::new(VmInner { raw });
         Ok(Self {
-            inner: Arc::new(VmInner { raw }),
+            _owner: Some(Arc::new(VmOwner(Arc::clone(&inner)))),
+            inner,
         })
     }
-
     pub fn get_java_vm(&self) -> Result<NonNull<RawJavaVM>, Error> {
         let raw = unsafe { ffi::usagi_vm_get_java_vm(self.inner.raw.as_ptr()) };
 
@@ -101,10 +114,12 @@ impl Vm {
         Ok(())
     }
 
-    pub(crate) fn from_inner(inner: Arc<VmInner>) -> Self {
-        Self { inner }
+    pub(crate) fn from_callback(inner: Arc<VmInner>) -> Self {
+        Self {
+            _owner: None,
+            inner,
+        }
     }
-
     pub(crate) fn inner(&self) -> &Arc<VmInner> {
         &self.inner
     }

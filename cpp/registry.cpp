@@ -250,7 +250,6 @@ void retire_handle(std::shared_ptr<jnivm::MethodHandle> old_handle) {
   }
   reap_retired_handles();
 }
-
 struct CallbackOwner {
   void *data;
   UsagiMethodDrop drop;
@@ -265,7 +264,61 @@ struct CallbackOwner {
   void release() noexcept { released = true; }
 };
 
+std::mutex registered_classes_mtx;
+std::unordered_map<const jnivm::VM *, std::vector<std::weak_ptr<jnivm::Class>>>
+    registered_classes;
+
+void track_registered_class(const std::shared_ptr<jnivm::VM> &vm,
+                            const std::shared_ptr<jnivm::Class> &cl) {
+  std::lock_guard<std::mutex> lock(registered_classes_mtx);
+  auto &list = registered_classes[vm.get()];
+  list.erase(std::remove_if(list.begin(), list.end(),
+                            [&cl](const std::weak_ptr<jnivm::Class> &w) {
+                              auto locked = w.lock();
+                              return !locked || locked == cl;
+                            }),
+             list.end());
+  list.push_back(cl);
+}
+
 } // namespace
+
+namespace usagi {
+
+void clear_registered_methods(const std::shared_ptr<jnivm::VM> &vm) noexcept {
+  if (!vm) {
+    return;
+  }
+  std::vector<std::weak_ptr<jnivm::Class>> classes;
+  {
+    std::lock_guard<std::mutex> lock(registered_classes_mtx);
+    auto it = registered_classes.find(vm.get());
+    if (it != registered_classes.end()) {
+      classes = std::move(it->second);
+      registered_classes.erase(it);
+    }
+  }
+  for (const auto &weak_cls : classes) {
+    auto cl = weak_cls.lock();
+    if (!cl) {
+      continue;
+    }
+    std::vector<std::shared_ptr<jnivm::MethodHandle>> old_handles;
+    {
+      std::lock_guard<std::mutex> lock(cl->mtx);
+      for (const auto &m : cl->methods) {
+        if (m && m->nativehandle) {
+          old_handles.push_back(std::move(m->nativehandle));
+        }
+      }
+    }
+    for (auto &handle : old_handles) {
+      retire_handle(std::move(handle));
+    }
+  }
+}
+
+} // namespace usagi
 
 extern "C" {
 
@@ -346,6 +399,7 @@ jint usagi_class_register_method(UsagiObject *class_object, const char *name,
             cl->methods.push_back(method);
           }
         }
+        track_registered_class(class_object->owner, cl);
         retire_handle(std::move(old_handle));
         usagi::clear_error();
         return USAGI_OK;

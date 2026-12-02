@@ -49,6 +49,12 @@ UsagiVm *usagi_vm_create(void) {
 }
 
 void usagi_vm_destroy(UsagiVm *vm) { delete vm; }
+void usagi_vm_shutdown(UsagiVm *vm) {
+  if (!vm || !vm->inner) {
+    return;
+  }
+  usagi::clear_registered_methods(vm->inner);
+}
 
 JavaVM *usagi_vm_get_java_vm(UsagiVm *vm) {
   return usagi::catch_to_ptr<JavaVM>(

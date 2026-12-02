@@ -42,6 +42,7 @@ typedef enum UsagiArrayKind {
 /* create and destroy a VM */
 UsagiVm *usagi_vm_create(void);
 void usagi_vm_destroy(UsagiVm *vm);
+void usagi_vm_shutdown(UsagiVm *vm);
 
 /* access the JNI interfaces */
 JavaVM *usagi_vm_get_java_vm(UsagiVm *vm);

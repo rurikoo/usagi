@@ -499,3 +499,74 @@ fn nested_int_arrays_match_expected_dimensions() {
     assert!(take_2d.call(None, &[Value::Array(arr_2d)]).is_ok());
     assert!(take_2d.call(None, &[Value::Array(arr_3d)]).is_err());
 }
+#[test]
+fn array_elements_match_cloneable_serializable_and_covariant_nested_arrays() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+
+    let cls = env.define_class("usagi/NestedCovariance").unwrap();
+    cls.register_static_method("takeCloneableArr", "([Ljava/lang/Cloneable;)V", |_, _| {
+        Ok(Value::Void)
+    })
+    .unwrap();
+    cls.register_static_method(
+        "takeSerializableArr",
+        "([Ljava/io/Serializable;)V",
+        |_, _| Ok(Value::Void),
+    )
+    .unwrap();
+    cls.register_static_method("takeObj2D", "([[Ljava/lang/Object;)V", |_, _| {
+        Ok(Value::Void)
+    })
+    .unwrap();
+    cls.register_static_method("takeCharSeq2D", "([[Ljava/lang/CharSequence;)V", |_, _| {
+        Ok(Value::Void)
+    })
+    .unwrap();
+    cls.register_static_method("takeStr2D", "([[Ljava/lang/String;)V", |_, _| {
+        Ok(Value::Void)
+    })
+    .unwrap();
+
+    let take_cloneable = cls
+        .static_method("takeCloneableArr", "([Ljava/lang/Cloneable;)V")
+        .unwrap();
+    let take_serializable = cls
+        .static_method("takeSerializableArr", "([Ljava/io/Serializable;)V")
+        .unwrap();
+    let take_obj_2d = cls
+        .static_method("takeObj2D", "([[Ljava/lang/Object;)V")
+        .unwrap();
+    let take_cs_2d = cls
+        .static_method("takeCharSeq2D", "([[Ljava/lang/CharSequence;)V")
+        .unwrap();
+    let take_str_2d = cls
+        .static_method("takeStr2D", "([[Ljava/lang/String;)V")
+        .unwrap();
+
+    let int_arr_cls = env.find_class("[I").unwrap();
+    let int_2d = env.new_object_array(1, &int_arr_cls, None).unwrap();
+    assert!(
+        take_cloneable
+            .call(None, &[Value::Array(int_2d.clone())])
+            .is_ok()
+    );
+    assert!(
+        take_serializable
+            .call(None, &[Value::Array(int_2d)])
+            .is_ok()
+    );
+
+    let str_arr_cls = env.find_class("[Ljava/lang/String;").unwrap();
+    let str_2d = env.new_object_array(1, &str_arr_cls, None).unwrap();
+    assert!(
+        take_obj_2d
+            .call(None, &[Value::Array(str_2d.clone())])
+            .is_ok()
+    );
+    assert!(take_cs_2d.call(None, &[Value::Array(str_2d)]).is_ok());
+
+    let bb_arr_cls = env.find_class("[Ljava/nio/ByteBuffer;").unwrap();
+    let bb_2d = env.new_object_array(1, &bb_arr_cls, None).unwrap();
+    assert!(take_str_2d.call(None, &[Value::Array(bb_2d)]).is_err());
+}

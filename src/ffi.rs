@@ -60,6 +60,7 @@ pub struct UsagiObject {
 unsafe extern "C" {
     pub fn usagi_vm_create() -> *mut UsagiVm;
     pub fn usagi_vm_destroy(vm: *mut UsagiVm);
+    pub fn usagi_vm_shutdown(vm: *mut UsagiVm);
 
     pub fn usagi_vm_get_java_vm(vm: *mut UsagiVm) -> *mut JavaVM;
     pub fn usagi_vm_get_jni_env(vm: *mut UsagiVm) -> *mut JNIEnv;

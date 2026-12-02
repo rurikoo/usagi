@@ -56,7 +56,7 @@ pub(crate) unsafe extern "C" fn trampoline(
         let Some(vm_inner) = holder.vm.upgrade() else {
             return Err(Error::new("callback", "VM has already been destroyed"));
         };
-        let vm = Vm::from_inner(vm_inner);
+        let vm = Vm::from_callback(vm_inner);
         let raw_env_nn =
             NonNull::new(raw_env).ok_or_else(|| Error::new("callback", "null JNIEnv pointer"))?;
         let mut env = Env::new(&vm, raw_env_nn);

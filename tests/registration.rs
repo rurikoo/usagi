@@ -312,6 +312,41 @@ fn replaced_callback_capturing_global_ref_allows_vm_drop() {
 }
 
 #[test]
+fn unreplaced_callback_capturing_global_ref_drops_on_vm_drop() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    struct DropSpy(Arc<AtomicUsize>);
+    impl Drop for DropSpy {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let external_global = {
+        let vm = Vm::new().unwrap();
+        let env = vm.env().unwrap();
+        let class = env.define_class("usagi/UnreplacedCapture").unwrap();
+        let captured = class.to_global();
+        let ext = env.new_string("external").unwrap().into_global();
+        let spy = DropSpy(Arc::clone(&drops));
+
+        class
+            .register_static_method("f", "()I", move |_, _| {
+                let _ = (&captured, &spy);
+                Ok(Value::Int(7))
+            })
+            .unwrap();
+
+        let f = class.static_method("f", "()I").unwrap();
+        assert!(matches!(f.call(None, &[]).unwrap(), Output::Int(7)));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        ext
+    };
+
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(external_global);
+}
+
+#[test]
 fn panicking_payload_drop_does_not_abort_in_trampoline_or_drop_holder() {
     struct EvilPayload;
     impl Drop for EvilPayload {
