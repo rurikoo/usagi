@@ -387,3 +387,80 @@ fn panicking_payload_drop_does_not_abort_in_trampoline_or_drop_holder() {
     let replace = class.static_method("replace", "()I").unwrap();
     assert!(matches!(replace.call(None, &[]).unwrap(), Output::Int(2)));
 }
+
+#[test]
+fn concurrent_vm_drop_while_callback_dispatches_nested_method_does_not_crash() {
+    use std::sync::Barrier;
+
+    for _ in 0..8 {
+        let vm = Vm::new().unwrap();
+        let worker_ready = Arc::new(Barrier::new(2));
+        let main_dropped = Arc::new(Barrier::new(2));
+        let result = {
+            let env = vm.env().unwrap();
+            let class = env.define_class("usagi/ConcurrentShutdown").unwrap();
+            class
+                .register_static_method("ping", "()I", |_, _| Ok(Value::Int(7)))
+                .unwrap();
+
+            let class_for_cb = class.to_global();
+            let ready_cb = Arc::clone(&worker_ready);
+            let dropped_cb = Arc::clone(&main_dropped);
+            class
+                .register_static_method("outer", "()I", move |env, _| {
+                    ready_cb.wait();
+                    dropped_cb.wait();
+                    let cls = class_for_cb.as_class(env)?;
+                    let ping = cls.static_method("ping", "()I")?;
+                    match ping.call(None, &[])? {
+                        Output::Int(v) => Ok(Value::Int(v)),
+                        _ => Err(Error::new("test", "unexpected output")),
+                    }
+                })
+                .unwrap();
+
+            // Keep a GlobalRef alive on the worker thread so VmInner stays alive across Vm::drop.
+            let worker_class = class.to_global();
+            let raw_vm = vm.get_java_vm().unwrap().as_ptr() as usize;
+            std::thread::spawn(move || {
+                let java_vm = raw_vm as *mut usagi::RawJavaVM;
+                let mut raw_env: *mut usagi::RawJNIEnv = std::ptr::null_mut();
+                let threw = unsafe {
+                    let attach = (**java_vm).v1_1.AttachCurrentThread;
+                    assert_eq!(
+                        attach(java_vm, (&raw mut raw_env).cast(), std::ptr::null_mut()),
+                        0
+                    );
+                    let v1_1 = (**raw_env).v1_1;
+                    let v1_2 = (**raw_env).v1_2;
+                    let cls_name = CString::new("usagi/ConcurrentShutdown").unwrap();
+                    let outer_name = CString::new("outer").unwrap();
+                    let outer_sig = CString::new("()I").unwrap();
+                    let cls = (v1_1.FindClass)(raw_env, cls_name.as_ptr());
+                    let mid = (v1_1.GetStaticMethodID)(
+                        raw_env,
+                        cls,
+                        outer_name.as_ptr(),
+                        outer_sig.as_ptr(),
+                    );
+                    let _ = (v1_1.CallStaticIntMethodA)(raw_env, cls, mid, std::ptr::null());
+                    let threw = (v1_2.ExceptionCheck)(raw_env);
+                    if threw {
+                        (v1_1.ExceptionClear)(raw_env);
+                    }
+                    (v1_1.DeleteLocalRef)(raw_env, cls);
+                    let detach = (**java_vm).v1_1.DetachCurrentThread;
+                    assert_eq!(detach(java_vm), 0);
+                    threw
+                };
+                drop(worker_class);
+                threw
+            })
+        };
+
+        worker_ready.wait();
+        drop(vm);
+        main_dropped.wait();
+        assert!(result.join().unwrap());
+    }
+}
