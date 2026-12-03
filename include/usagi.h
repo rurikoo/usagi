@@ -38,7 +38,6 @@ typedef enum UsagiArrayKind {
   USAGI_ARRAY_KIND_DOUBLE = 8,
   USAGI_ARRAY_KIND_OBJECT = 9
 } UsagiArrayKind;
-
 /* create and destroy a VM */
 UsagiVm *usagi_vm_create(void);
 void usagi_vm_destroy(UsagiVm *vm);
@@ -141,6 +140,9 @@ jint usagi_class_register_method(UsagiObject *class_object, const char *name,
 
 /* sets the thread-local native error message, used by Rust callbacks */
 void usagi_set_error(const char *message);
+
+/* test only: usagi/Test.fail()I, always throws */
+jint usagi_test_register_fail(UsagiVm *vm);
 
 /* error from the last failed call on this thread */
 const char *usagi_last_error(void);
