@@ -1,4 +1,5 @@
 use crate::error::Error;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     Boolean,
@@ -88,13 +89,14 @@ impl Parser<'_> {
                 }
 
                 let name = std::str::from_utf8(&self.bytes[start..start + offset])
-                    .map_err(|_| err("class name is not valid utf-8"))?
-                    .to_owned();
+                    .map_err(|_| err("class name is not valid utf-8"))?;
+
+                validate_internal_class_name(name, start)?;
 
                 // move past the ';'
                 self.pos = start + offset + 1;
 
-                Ok(Type::Object(name))
+                Ok(Type::Object(name.to_owned()))
             }
             Some(b'[') => {
                 if depth >= 255 {
@@ -117,8 +119,47 @@ impl Parser<'_> {
     }
 }
 
+fn validate_internal_class_name(name: &str, start: usize) -> Result<(), Error> {
+    if name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+        return Err(err(format!(
+            "invalid slash placement in class name at position {start}"
+        )));
+    }
+
+    if let Some(bad) = name.chars().find(|&c| matches!(c, '\0' | '.' | '[')) {
+        return Err(err(format!(
+            "invalid character {bad:?} in class name at position {start}"
+        )));
+    }
+
+    Ok(())
+}
+
 fn err(message: impl Into<String>) -> Error {
     Error::new("signature parse", message)
+}
+
+impl Type {
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let mut parser = Parser {
+            bytes: text.as_bytes(),
+            pos: 0,
+        };
+
+        let ty = parser.parse_type(0)?;
+        if ty == Type::Void {
+            return Err(err("void is not a valid field type"));
+        }
+
+        if parser.pos != parser.bytes.len() {
+            return Err(err(format!(
+                "unexpected trailing data at position {}",
+                parser.pos
+            )));
+        }
+
+        Ok(ty)
+    }
 }
 
 impl Signature {
@@ -257,7 +298,6 @@ mod tests {
 
     #[test]
     fn continues_after_object_type() {
-        // proves the cursor moved past the ';'
         let sig = parse_ok("(Ljava/lang/String;I)Z");
         assert_eq!(sig.args, vec![obj("java/lang/String"), Type::Int]);
         assert_eq!(sig.ret, Type::Boolean);
@@ -271,7 +311,6 @@ mod tests {
 
     #[test]
     fn class_names_containing_type_letters_are_not_misread() {
-        // 'L', 'J', 'I' and so on inside the name must not count as types
         let sig = parse_ok("(Ljava/lang/Long;)Ljava/lang/Integer;");
         assert_eq!(sig.args, vec![obj("java/lang/Long")]);
         assert_eq!(sig.ret, obj("java/lang/Integer"));
@@ -355,7 +394,7 @@ mod tests {
     fn rejects_unknown_type_codes() {
         parse_err("(Q)V", "unknown type code");
         parse_err("()Q", "unknown type code");
-        parse_err("(i)V", "unknown type code"); // codes are case sensitive
+        parse_err("(i)V", "unknown type code");
     }
 
     #[test]
@@ -374,6 +413,16 @@ mod tests {
     #[test]
     fn rejects_empty_class_name() {
         parse_err("(L;)V", "empty class name");
+    }
+
+    #[test]
+    fn rejects_invalid_class_names() {
+        parse_err("(Ljava.lang.String;)V", "invalid character");
+        parse_err("(L[I;)V", "invalid character");
+        parse_err("(Lfoo\0bar;)V", "invalid character");
+        parse_err("(L/java/lang/String;)V", "invalid slash");
+        parse_err("(Ljava/lang/String/;)V", "invalid slash");
+        parse_err("(Ljava//lang/String;)V", "invalid slash");
     }
 
     #[test]
@@ -402,5 +451,37 @@ mod tests {
     #[test]
     fn rejects_excessive_array_depth() {
         parse_err(&format!("({}I)V", "[".repeat(256)), "nesting");
+    }
+
+    #[test]
+    fn type_parse_parses_all_field_descriptors() {
+        assert_eq!(Type::parse("Z").unwrap(), Type::Boolean);
+        assert_eq!(Type::parse("B").unwrap(), Type::Byte);
+        assert_eq!(Type::parse("C").unwrap(), Type::Char);
+        assert_eq!(Type::parse("S").unwrap(), Type::Short);
+        assert_eq!(Type::parse("I").unwrap(), Type::Int);
+        assert_eq!(Type::parse("J").unwrap(), Type::Long);
+        assert_eq!(Type::parse("F").unwrap(), Type::Float);
+        assert_eq!(Type::parse("D").unwrap(), Type::Double);
+        assert_eq!(
+            Type::parse("Ljava/lang/String;").unwrap(),
+            obj("java/lang/String")
+        );
+        assert_eq!(Type::parse("[B").unwrap(), arr(Type::Byte));
+        assert_eq!(
+            Type::parse("[[Ljava/lang/String;").unwrap(),
+            arr(arr(obj("java/lang/String")))
+        );
+    }
+
+    #[test]
+    fn type_parse_rejects_invalid_descriptors() {
+        assert!(Type::parse("").is_err());
+        assert!(Type::parse("V").is_err());
+        assert!(Type::parse("[V").is_err());
+        assert!(Type::parse("II").is_err());
+        assert!(Type::parse("Ljava/lang/String;I").is_err());
+        assert!(Type::parse("Ljava.lang.String;").is_err());
+        assert!(Type::parse(&format!("{}I", "[".repeat(256))).is_err());
     }
 }

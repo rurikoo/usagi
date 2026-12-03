@@ -19,16 +19,37 @@ enum {
   USAGI_EXCEPTION = -3
 };
 
+typedef enum UsagiObjectKind {
+  USAGI_OBJECT_KIND_OBJECT = 0,
+  USAGI_OBJECT_KIND_CLASS = 1,
+  USAGI_OBJECT_KIND_STRING = 2,
+  USAGI_OBJECT_KIND_ARRAY = 3
+} UsagiObjectKind;
+
+typedef enum UsagiArrayKind {
+  USAGI_ARRAY_KIND_NONE = 0,
+  USAGI_ARRAY_KIND_BOOLEAN = 1,
+  USAGI_ARRAY_KIND_BYTE = 2,
+  USAGI_ARRAY_KIND_CHAR = 3,
+  USAGI_ARRAY_KIND_SHORT = 4,
+  USAGI_ARRAY_KIND_INT = 5,
+  USAGI_ARRAY_KIND_LONG = 6,
+  USAGI_ARRAY_KIND_FLOAT = 7,
+  USAGI_ARRAY_KIND_DOUBLE = 8,
+  USAGI_ARRAY_KIND_OBJECT = 9
+} UsagiArrayKind;
 /* create and destroy a VM */
 UsagiVm *usagi_vm_create(void);
 void usagi_vm_destroy(UsagiVm *vm);
+void usagi_vm_shutdown(UsagiVm *vm);
 
 /* access the JNI interfaces */
 JavaVM *usagi_vm_get_java_vm(UsagiVm *vm);
 JNIEnv *usagi_vm_get_jni_env(UsagiVm *vm);
 
-/* thread lifecycle */
-jint usagi_vm_attach_current_thread(UsagiVm *vm, JNIEnv **out_env);
+/* thread lifecycle; out_attached is set to 1 only if this call attached the thread */
+jint usagi_vm_attach_current_thread(UsagiVm *vm, JNIEnv **out_env,
+                                    int *out_attached);
 
 jint usagi_vm_detach_current_thread(UsagiVm *vm);
 
@@ -44,25 +65,81 @@ UsagiObject *usagi_vm_new_string_utf16(UsagiVm *vm, const uint16_t *units,
 /* releases the reference and the handle */
 void usagi_object_destroy(UsagiObject *object);
 
+int usagi_object_kind(const UsagiObject *object);
+int usagi_object_array_kind(const UsagiObject *object);
+const char *usagi_object_array_element_class(const UsagiObject *object);
+jint usagi_object_is_instance_of_name(const UsagiObject *object,
+                                      const char *class_name,
+                                      int *out_is_instance);
+jint usagi_class_is_assignable_from_names(const UsagiObject *object,
+                                          const char *sub_class_name,
+                                          const char *super_class_name,
+                                          int *out_is_assignable);
+jobject usagi_object_jobject(const UsagiObject *object);
+jobject usagi_object_to_local_ref(JNIEnv *env, const UsagiObject *object);
+UsagiObject *usagi_wrap_jobject(UsagiVm *vm, JNIEnv *env, jobject ref,
+                                int expected_kind);
+
 jint usagi_string_utf16_length(const UsagiObject *object, size_t *out_length);
 
 jint usagi_string_copy_utf16(const UsagiObject *object, uint16_t *buffer,
                              size_t capacity, size_t *out_length);
+
+/* arrays */
+UsagiObject *usagi_vm_new_primitive_array(UsagiVm *vm, int array_kind,
+                                          size_t length);
+UsagiObject *usagi_vm_new_object_array(UsagiVm *vm, size_t length,
+                                       const UsagiObject *element_class,
+                                       const UsagiObject *init);
+jint usagi_array_length(const UsagiObject *array, size_t *out_length);
+jint usagi_object_array_get(const UsagiObject *array, size_t index,
+                            UsagiObject **out_element);
+jint usagi_object_array_set(UsagiObject *array, size_t index,
+                            const UsagiObject *value);
+jint usagi_array_get_region(const UsagiObject *array, int element_kind,
+                            size_t start, size_t length, void *buffer);
+jint usagi_array_set_region(UsagiObject *array, int element_kind,
+                            size_t start, size_t length, const void *buffer);
+jint usagi_array_get_elements(UsagiObject *array, int element_kind,
+                              void **out_ptr, jboolean *out_is_copy);
+jint usagi_array_release_elements(UsagiObject *array, int element_kind,
+                                  void *ptr, jint mode);
+
+/* direct ByteBuffer */
+UsagiObject *usagi_vm_new_direct_byte_buffer(UsagiVm *vm, void *address,
+                                             jlong capacity);
+jint usagi_direct_buffer_address(const UsagiObject *buffer, void **out_address);
+jint usagi_direct_buffer_capacity(const UsagiObject *buffer,
+                                  jlong *out_capacity);
 
 /* jmethodID, or NULL on failure */
 void *usagi_class_get_method(const UsagiObject *class_object, const char *name,
                              const char *signature, int is_static);
 
 /* return_kind: JNI type char of the return type
-   out_object_kind: UsagiObjectKind for L results */
+   out_object_kind: UsagiObjectKind for L / [ results */
 jint usagi_call_method(const UsagiObject *class_object,
                        const UsagiObject *receiver, void *method_id,
                        int is_static, char return_kind, jvalue *args,
                        jvalue *out_value, int out_object_kind,
                        UsagiObject **out_object);
 
-/* test only: usagi/Test.add(II)I */
-jint usagi_test_register_add(UsagiVm *vm);
+/* Rust callback receiving JNIEnv, arguments, and writing the return value */
+typedef jint (*UsagiMethodCallback)(void *user_data, JNIEnv *env,
+                                    const jvalue *args, jvalue *out_value);
+
+/* frees user_data; called when the method is replaced or the VM is destroyed */
+typedef void (*UsagiMethodDrop)(void *user_data);
+
+/* registers or replaces a method; takes ownership of user_data on every path */
+jint usagi_class_register_method(UsagiObject *class_object, const char *name,
+                                 const char *signature, int is_static,
+                                 char return_kind, void *user_data,
+                                 UsagiMethodCallback callback,
+                                 UsagiMethodDrop drop);
+
+/* sets the thread-local native error message, used by Rust callbacks */
+void usagi_set_error(const char *message);
 
 /* test only: usagi/Test.fail()I, always throws */
 jint usagi_test_register_fail(UsagiVm *vm);

@@ -1,7 +1,15 @@
-use crate::{error::Error, sig::Type};
+use crate::{
+    array::JavaArray,
+    class::Class,
+    error::Error,
+    object::{Object, ObjectKind},
+    sig::Type,
+    string::JavaString,
+};
 
-#[derive(Debug, Clone, Copy)]
-pub enum Value {
+#[derive(Debug, Clone)]
+pub enum Value<'env> {
+    Void,
     Boolean(bool),
     Byte(i8),
     Char(u16),
@@ -10,13 +18,18 @@ pub enum Value {
     Long(i64),
     Float(f32),
     Double(f64),
+    Object(Object<'env>),
+    String(JavaString<'env>),
+    Class(Class<'env>),
+    Array(JavaArray<'env>),
     /// valid for any object or array param
     Null,
 }
 
-impl Value {
+impl<'env> Value<'env> {
     pub fn name(&self) -> &'static str {
         match self {
+            Value::Void => "void",
             Value::Boolean(_) => "boolean",
             Value::Byte(_) => "byte",
             Value::Char(_) => "char",
@@ -25,7 +38,21 @@ impl Value {
             Value::Long(_) => "long",
             Value::Float(_) => "float",
             Value::Double(_) => "double",
+            Value::Object(_) => "object",
+            Value::String(_) => "string",
+            Value::Class(_) => "class",
+            Value::Array(_) => "array",
             Value::Null => "null",
+        }
+    }
+
+    pub(crate) fn as_object(&self) -> Option<&Object<'env>> {
+        match self {
+            Value::Object(object) => Some(object),
+            Value::String(string) => Some(string.as_object()),
+            Value::Class(class) => Some(class.as_object()),
+            Value::Array(array) => Some(array.as_object()),
+            _ => None,
         }
     }
 }
@@ -49,23 +76,67 @@ impl Type {
 }
 
 /// returns true when value passed where expected is declared
-fn fits(value: &Value, expected: &Type) -> bool {
-    matches!(
-        (value, expected),
+pub(crate) fn fits(value: &Value<'_>, expected: &Type) -> bool {
+    match (value, expected) {
         (Value::Boolean(_), Type::Boolean)
-            | (Value::Byte(_), Type::Byte)
-            | (Value::Char(_), Type::Char)
-            | (Value::Short(_), Type::Short)
-            | (Value::Int(_), Type::Int)
-            | (Value::Long(_), Type::Long)
-            | (Value::Float(_), Type::Float)
-            | (Value::Double(_), Type::Double)
-            | (Value::Null, Type::Object(_) | Type::Array(_))
+        | (Value::Byte(_), Type::Byte)
+        | (Value::Char(_), Type::Char)
+        | (Value::Short(_), Type::Short)
+        | (Value::Int(_), Type::Int)
+        | (Value::Long(_), Type::Long)
+        | (Value::Float(_), Type::Float)
+        | (Value::Double(_), Type::Double) => true,
+        (Value::Null, Type::Object(_) | Type::Array(_)) => true,
+        (Value::String(_), Type::Object(name)) => string_fits_class(name),
+        (Value::Class(_), Type::Object(name)) => class_fits_class(name),
+        (Value::Array(array), Type::Array(element)) => array.matches_type(element),
+        (Value::Array(_), Type::Object(name)) => array_fits_class(name),
+        (Value::Object(object), Type::Object(name)) => match object.kind() {
+            ObjectKind::String => string_fits_class(name),
+            ObjectKind::Class => class_fits_class(name),
+            ObjectKind::Array(_) => array_fits_class(name),
+            ObjectKind::Object => name == "java/lang/Object" || object.is_instance_of_name(name),
+        },
+        (Value::Object(object), Type::Array(element)) => match object.kind() {
+            ObjectKind::Array(_) => JavaArray::from_object(object.clone()).matches_type(element),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn string_fits_class(name: &str) -> bool {
+    matches!(
+        name,
+        "java/lang/String"
+            | "java/lang/Object"
+            | "java/lang/CharSequence"
+            | "java/io/Serializable"
+            | "java/lang/Comparable"
+    )
+}
+
+fn class_fits_class(name: &str) -> bool {
+    matches!(
+        name,
+        "java/lang/Class"
+            | "java/lang/Object"
+            | "java/io/Serializable"
+            | "java/lang/reflect/Type"
+            | "java/lang/reflect/GenericDeclaration"
+            | "java/lang/reflect/AnnotatedElement"
+    )
+}
+
+fn array_fits_class(name: &str) -> bool {
+    matches!(
+        name,
+        "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
     )
 }
 
 /// checks that args can be passed to a method with params expected
-pub fn check_args(args: &[Value], expected: &[Type]) -> Result<(), Error> {
+pub fn check_args(args: &[Value<'_>], expected: &[Type]) -> Result<(), Error> {
     if args.len() != expected.len() {
         return Err(Error::new(
             "argument check",
@@ -143,6 +214,8 @@ mod tests {
     #[test]
     fn void_never_fits() {
         assert!(!fits(&Value::Int(1), &Type::Void));
+        assert!(!fits(&Value::Void, &Type::Void));
+        assert!(!fits(&Value::Void, &Type::Int));
     }
 
     #[test]

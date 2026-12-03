@@ -12,7 +12,13 @@ set(JNIVM_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/libjnivm)
 
 add_library(usagi_bridge STATIC
-    cpp/bridge.cpp
+    cpp/error.cpp
+    cpp/vm.cpp
+    cpp/object.cpp
+    cpp/array.cpp
+    cpp/bytebuffer.cpp
+    cpp/registry.cpp
+    cpp/call.cpp
 )
 
 set_target_properties(usagi_bridge PROPERTIES

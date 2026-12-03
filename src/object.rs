@@ -1,36 +1,41 @@
-use std::ptr::NonNull;
+use std::{
+    ffi::{CStr, CString},
+    fmt,
+    marker::PhantomData,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
+};
 
-use crate::{error::Error, ffi, vm::Vm};
+use crate::{
+    array::{ArrayKind, JavaArray},
+    class::Class,
+    env::Env,
+    error::Error,
+    ffi,
+    string::JavaString,
+    vm::{Vm, VmInner, encode_modified_utf8},
+};
 
-pub struct Object<'vm> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectKind {
+    Object,
+    Class,
+    String,
+    Array(ArrayKind),
+}
+
+pub(crate) struct OwnedObject {
     pub(crate) raw: NonNull<ffi::UsagiObject>,
-    vm: &'vm Vm,
+    pub(crate) vm: Arc<VmInner>,
+    pub(crate) kind: ObjectKind,
+    pub(crate) array_element_class: Option<String>,
 }
 
-impl<'vm> Object<'vm> {
-    pub(crate) fn from_raw(
-        vm: &'vm Vm,
-        raw: *mut ffi::UsagiObject,
-        operation: &'static str,
-        fallback: &str,
-    ) -> Result<Self, Error> {
-        let raw = NonNull::new(raw).ok_or_else(|| Error::from_native(operation, fallback))?;
+unsafe impl Send for OwnedObject {}
+unsafe impl Sync for OwnedObject {}
 
-        Ok(Self { raw, vm })
-    }
-
-    pub(crate) fn vm(&self) -> &'vm Vm {
-        self.vm
-    }
-
-    #[allow(dead_code)]
-    /// true when this object was created by vm
-    pub(crate) fn belongs_to(&self, vm: &Vm) -> bool {
-        std::ptr::eq(self.vm, vm)
-    }
-}
-
-impl Drop for Object<'_> {
+impl Drop for OwnedObject {
     fn drop(&mut self) {
         unsafe {
             ffi::usagi_object_destroy(self.raw.as_ptr());
@@ -38,8 +43,236 @@ impl Drop for Object<'_> {
     }
 }
 
+#[derive(Clone)]
+pub struct Object<'env> {
+    inner: Arc<OwnedObject>,
+    _marker: PhantomData<(&'env (), Rc<()>)>,
+}
+
+impl fmt::Debug for Object<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Object")
+            .field("kind", &self.inner.kind)
+            .finish()
+    }
+}
+
+impl<'env> Object<'env> {
+    pub(crate) fn from_raw(
+        vm: Arc<VmInner>,
+        raw: *mut ffi::UsagiObject,
+        operation: &'static str,
+        fallback: &str,
+    ) -> Result<Self, Error> {
+        let raw = NonNull::new(raw).ok_or_else(|| Error::from_native(operation, fallback))?;
+        let kind = match unsafe { ffi::usagi_object_kind(raw.as_ptr()) } {
+            ffi::USAGI_OBJECT_KIND_CLASS => ObjectKind::Class,
+            ffi::USAGI_OBJECT_KIND_STRING => ObjectKind::String,
+            ffi::USAGI_OBJECT_KIND_ARRAY => {
+                let array_kind =
+                    ArrayKind::from_ffi(unsafe { ffi::usagi_object_array_kind(raw.as_ptr()) })
+                        .ok_or_else(|| Error::new(operation, "unknown java array kind"))?;
+                ObjectKind::Array(array_kind)
+            }
+            _ => ObjectKind::Object,
+        };
+        let array_element_class = if matches!(kind, ObjectKind::Array(ArrayKind::Object)) {
+            let ptr = unsafe { ffi::usagi_object_array_element_class(raw.as_ptr()) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(
+                    unsafe { CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            inner: Arc::new(OwnedObject {
+                raw,
+                vm,
+                kind,
+                array_element_class,
+            }),
+            _marker: PhantomData,
+        })
+    }
+
+    pub(crate) fn from_owned(inner: Arc<OwnedObject>) -> Self {
+        Self {
+            inner,
+            _marker: PhantomData,
+        }
+    }
+
+    pub(crate) fn raw(&self) -> NonNull<ffi::UsagiObject> {
+        self.inner.raw
+    }
+
+    pub(crate) fn kind(&self) -> ObjectKind {
+        self.inner.kind
+    }
+
+    pub(crate) fn array_element_class(&self) -> Option<&str> {
+        self.inner.array_element_class.as_deref()
+    }
+
+    pub(crate) fn is_instance_of_name(&self, class_name: &str) -> bool {
+        if class_name.contains('\0') {
+            return false;
+        }
+        let name = encode_modified_utf8(class_name);
+        let Ok(cname) = CString::from_vec_with_nul(name) else {
+            return false;
+        };
+        let mut out = 0;
+        let status = unsafe {
+            ffi::usagi_object_is_instance_of_name(
+                self.raw().as_ptr().cast_const(),
+                cname.as_ptr(),
+                &mut out,
+            )
+        };
+        status == ffi::USAGI_OK && out != 0
+    }
+
+    pub(crate) fn is_class_assignable(&self, sub_class: &str, super_class: &str) -> bool {
+        if sub_class.contains('\0') || super_class.contains('\0') {
+            return false;
+        }
+        let Ok(sub) = CString::from_vec_with_nul(encode_modified_utf8(sub_class)) else {
+            return false;
+        };
+        let Ok(sup) = CString::from_vec_with_nul(encode_modified_utf8(super_class)) else {
+            return false;
+        };
+        let mut out = 0;
+        let status = unsafe {
+            ffi::usagi_class_is_assignable_from_names(
+                self.raw().as_ptr().cast_const(),
+                sub.as_ptr(),
+                sup.as_ptr(),
+                &mut out,
+            )
+        };
+        status == ffi::USAGI_OK && out != 0
+    }
+
+    pub(crate) fn vm_inner(&self) -> &Arc<VmInner> {
+        &self.inner.vm
+    }
+
+    pub(crate) fn belongs_to_inner(&self, vm: &Arc<VmInner>) -> bool {
+        Arc::ptr_eq(&self.inner.vm, vm)
+    }
+
+    /// true when this object belongs to vm
+    pub fn belongs_to(&self, vm: &Vm) -> bool {
+        vm.same_vm(&self.inner.vm)
+    }
+
+    pub fn into_string(self) -> Result<JavaString<'env>, Error> {
+        if self.inner.kind != ObjectKind::String {
+            return Err(Error::new("object cast", "object is not a java string"));
+        }
+        Ok(JavaString::from_object(self))
+    }
+
+    pub fn into_class(self) -> Result<Class<'env>, Error> {
+        if self.inner.kind != ObjectKind::Class {
+            return Err(Error::new("object cast", "object is not a java class"));
+        }
+        Ok(Class::from_object(self))
+    }
+
+    pub fn into_array(self) -> Result<JavaArray<'env>, Error> {
+        if !matches!(self.inner.kind, ObjectKind::Array(_)) {
+            return Err(Error::new("object cast", "object is not a java array"));
+        }
+        Ok(JavaArray::from_object(self))
+    }
+
+    /// promotes a clone of this handle to GlobalRef
+    pub fn to_global(&self) -> GlobalRef {
+        GlobalRef {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// converts this handle into GlobalRef
+    pub fn into_global(self) -> GlobalRef {
+        GlobalRef { inner: self.inner }
+    }
+}
+
+/// static java global reference that can be shared across threads
+#[derive(Clone)]
+pub struct GlobalRef {
+    inner: Arc<OwnedObject>,
+}
+
+impl GlobalRef {
+    pub fn belongs_to(&self, vm: &Vm) -> bool {
+        vm.same_vm(&self.inner.vm)
+    }
+
+    /// binds this global reference to an attached Env as an Object
+    pub fn as_object<'env>(&self, env: &'env Env<'_>) -> Result<Object<'env>, Error> {
+        if !env.vm().same_vm(&self.inner.vm) {
+            return Err(Error::new(
+                "global reference",
+                "global reference belongs to a different vm",
+            ));
+        }
+
+        Ok(Object::from_owned(Arc::clone(&self.inner)))
+    }
+
+    /// binds this global reference as a Class if it refers to a java class
+    pub fn as_class<'env>(&self, env: &'env Env<'_>) -> Result<Class<'env>, Error> {
+        if self.inner.kind != ObjectKind::Class {
+            return Err(Error::new(
+                "global reference",
+                "global reference is not a Java class",
+            ));
+        }
+
+        Ok(Class::from_object(self.as_object(env)?))
+    }
+
+    /// binds this global reference as a JavaString if it refers to a Java string
+    pub fn as_string<'env>(&self, env: &'env Env<'_>) -> Result<JavaString<'env>, Error> {
+        if self.inner.kind != ObjectKind::String {
+            return Err(Error::new(
+                "global reference",
+                "global reference is not a Java string",
+            ));
+        }
+
+        Ok(JavaString::from_object(self.as_object(env)?))
+    }
+
+    /// binds this global reference as a JavaArray if it refers to a java array
+    pub fn as_array<'env>(&self, env: &'env Env<'_>) -> Result<JavaArray<'env>, Error> {
+        if !matches!(self.inner.kind, ObjectKind::Array(_)) {
+            return Err(Error::new(
+                "global reference",
+                "global reference is not a java array",
+            ));
+        }
+
+        Ok(JavaArray::from_object(self.as_object(env)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::Vm;
 
     #[test]
@@ -47,9 +280,30 @@ mod tests {
         let a = Vm::new().unwrap();
         let b = Vm::new().unwrap();
 
-        let string = a.new_string("hi").unwrap();
+        let env_a = a.env().unwrap();
+        let string = env_a.new_string("hi").unwrap();
 
-        assert!(string.object().belongs_to(&a));
-        assert!(!string.object().belongs_to(&b));
+        assert!(string.as_object().belongs_to(&a));
+        assert!(!string.as_object().belongs_to(&b));
+    }
+
+    #[test]
+    fn global_ref_works_across_threads_and_drops_on_detached_thread() {
+        let vm = Arc::new(Vm::new().unwrap());
+        let vm_worker = Arc::clone(&vm);
+
+        let global = std::thread::spawn(move || {
+            let guard = vm_worker.attach_current_thread().unwrap();
+            guard.new_string("from worker").unwrap().into_global()
+        })
+        .join()
+        .unwrap();
+
+        let env = vm.env().unwrap();
+        let bound = global.as_string(&env).unwrap();
+        assert_eq!(bound.to_string_lossy().unwrap(), "from worker");
+        drop(bound);
+
+        std::thread::spawn(move || drop(global)).join().unwrap();
     }
 }

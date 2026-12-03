@@ -1,4 +1,7 @@
+mod array;
+mod callback;
 mod class;
+mod env;
 mod error;
 mod ffi;
 mod method;
@@ -8,13 +11,15 @@ mod string;
 mod value;
 mod vm;
 
+pub use array::{ArrayElement, ArrayElements, ArrayKind, JavaArray, PinElement};
 pub use class::Class;
+pub use env::{AttachGuard, Env};
 pub use error::Error;
-pub use method::Method;
-pub use object::Object;
+pub use method::{Method, Output};
+pub use object::{GlobalRef, Object};
+pub use sig::{Signature, Type};
 pub use string::JavaString;
+pub use value::{Value, check_args};
 pub use vm::Vm;
 
 pub use ffi::{JNIEnv as RawJNIEnv, JavaVM as RawJavaVM};
-pub use sig::{Signature, Type};
-pub use value::{Value, check_args};

@@ -1,9 +1,7 @@
 #![allow(dead_code)]
-pub use jni_sys::{JNIEnv, JavaVM, jvalue};
+pub use jni_sys::{JNIEnv, JavaVM, jboolean, jlong, jobject, jvalue};
 use std::{
-    ffi::c_char,
-    ffi::c_int,
-    ffi::c_void,
+    ffi::{c_char, c_int, c_void},
     marker::{PhantomData, PhantomPinned},
 };
 
@@ -14,11 +12,38 @@ pub type Jint = i32;
 
 pub const JNI_OK: Jint = 0;
 pub const JNI_ERR: Jint = -1;
+pub const JNI_COMMIT: Jint = 1;
+pub const JNI_ABORT: Jint = 2;
 
 pub const USAGI_OK: Jint = 0;
 pub const USAGI_ERROR: Jint = -1;
 pub const USAGI_BUFFER_TOO_SMALL: Jint = -2;
 pub const USAGI_EXCEPTION: Jint = -3;
+
+pub const USAGI_OBJECT_KIND_OBJECT: c_int = 0;
+pub const USAGI_OBJECT_KIND_CLASS: c_int = 1;
+pub const USAGI_OBJECT_KIND_STRING: c_int = 2;
+pub const USAGI_OBJECT_KIND_ARRAY: c_int = 3;
+
+pub const USAGI_ARRAY_KIND_NONE: c_int = 0;
+pub const USAGI_ARRAY_KIND_BOOLEAN: c_int = 1;
+pub const USAGI_ARRAY_KIND_BYTE: c_int = 2;
+pub const USAGI_ARRAY_KIND_CHAR: c_int = 3;
+pub const USAGI_ARRAY_KIND_SHORT: c_int = 4;
+pub const USAGI_ARRAY_KIND_INT: c_int = 5;
+pub const USAGI_ARRAY_KIND_LONG: c_int = 6;
+pub const USAGI_ARRAY_KIND_FLOAT: c_int = 7;
+pub const USAGI_ARRAY_KIND_DOUBLE: c_int = 8;
+pub const USAGI_ARRAY_KIND_OBJECT: c_int = 9;
+
+pub type MethodCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    env: *mut JNIEnv,
+    args: *const jvalue,
+    out_value: *mut jvalue,
+) -> Jint;
+
+pub type MethodDrop = unsafe extern "C" fn(user_data: *mut c_void);
 
 #[repr(C)]
 pub struct UsagiVm {
@@ -35,11 +60,16 @@ pub struct UsagiObject {
 unsafe extern "C" {
     pub fn usagi_vm_create() -> *mut UsagiVm;
     pub fn usagi_vm_destroy(vm: *mut UsagiVm);
+    pub fn usagi_vm_shutdown(vm: *mut UsagiVm);
 
     pub fn usagi_vm_get_java_vm(vm: *mut UsagiVm) -> *mut JavaVM;
     pub fn usagi_vm_get_jni_env(vm: *mut UsagiVm) -> *mut JNIEnv;
 
-    pub fn usagi_vm_attach_current_thread(vm: *mut UsagiVm, out_env: *mut *mut JNIEnv) -> Jint;
+    pub fn usagi_vm_attach_current_thread(
+        vm: *mut UsagiVm,
+        out_env: *mut *mut JNIEnv,
+        out_attached: *mut c_int,
+    ) -> Jint;
 
     pub fn usagi_vm_detach_current_thread(vm: *mut UsagiVm) -> Jint;
 
@@ -54,6 +84,92 @@ unsafe extern "C" {
     ) -> *mut UsagiObject;
 
     pub fn usagi_object_destroy(object: *mut UsagiObject);
+
+    pub fn usagi_object_kind(object: *const UsagiObject) -> c_int;
+    pub fn usagi_object_array_kind(object: *const UsagiObject) -> c_int;
+    pub fn usagi_object_array_element_class(object: *const UsagiObject) -> *const c_char;
+    pub fn usagi_object_is_instance_of_name(
+        object: *const UsagiObject,
+        class_name: *const c_char,
+        out_is_instance: *mut c_int,
+    ) -> Jint;
+    pub fn usagi_class_is_assignable_from_names(
+        object: *const UsagiObject,
+        sub_class_name: *const c_char,
+        super_class_name: *const c_char,
+        out_is_assignable: *mut c_int,
+    ) -> Jint;
+    pub fn usagi_object_jobject(object: *const UsagiObject) -> jobject;
+    pub fn usagi_object_to_local_ref(env: *mut JNIEnv, object: *const UsagiObject) -> jobject;
+    pub fn usagi_wrap_jobject(
+        vm: *mut UsagiVm,
+        env: *mut JNIEnv,
+        ref_: jobject,
+        expected_kind: c_int,
+    ) -> *mut UsagiObject;
+
+    pub fn usagi_vm_new_primitive_array(
+        vm: *mut UsagiVm,
+        array_kind: c_int,
+        length: usize,
+    ) -> *mut UsagiObject;
+    pub fn usagi_vm_new_object_array(
+        vm: *mut UsagiVm,
+        length: usize,
+        element_class: *const UsagiObject,
+        init: *const UsagiObject,
+    ) -> *mut UsagiObject;
+    pub fn usagi_array_length(array: *const UsagiObject, out_length: *mut usize) -> Jint;
+    pub fn usagi_object_array_get(
+        array: *const UsagiObject,
+        index: usize,
+        out_element: *mut *mut UsagiObject,
+    ) -> Jint;
+    pub fn usagi_object_array_set(
+        array: *mut UsagiObject,
+        index: usize,
+        value: *const UsagiObject,
+    ) -> Jint;
+    pub fn usagi_array_get_region(
+        array: *const UsagiObject,
+        element_kind: c_int,
+        start: usize,
+        length: usize,
+        buffer: *mut c_void,
+    ) -> Jint;
+    pub fn usagi_array_set_region(
+        array: *mut UsagiObject,
+        element_kind: c_int,
+        start: usize,
+        length: usize,
+        buffer: *const c_void,
+    ) -> Jint;
+    pub fn usagi_array_get_elements(
+        array: *mut UsagiObject,
+        element_kind: c_int,
+        out_ptr: *mut *mut c_void,
+        out_is_copy: *mut jboolean,
+    ) -> Jint;
+    pub fn usagi_array_release_elements(
+        array: *mut UsagiObject,
+        element_kind: c_int,
+        ptr: *mut c_void,
+        mode: Jint,
+    ) -> Jint;
+
+    pub fn usagi_vm_new_direct_byte_buffer(
+        vm: *mut UsagiVm,
+        address: *mut c_void,
+        capacity: jlong,
+    ) -> *mut UsagiObject;
+    pub fn usagi_direct_buffer_address(
+        buffer: *const UsagiObject,
+        out_address: *mut *mut c_void,
+    ) -> Jint;
+    pub fn usagi_direct_buffer_capacity(
+        buffer: *const UsagiObject,
+        out_capacity: *mut jlong,
+    ) -> Jint;
 
     pub fn usagi_string_utf16_length(object: *const UsagiObject, out_length: *mut usize) -> Jint;
 
@@ -71,6 +187,19 @@ unsafe extern "C" {
         is_static: c_int,
     ) -> *mut c_void;
 
+    pub fn usagi_class_register_method(
+        class_object: *mut UsagiObject,
+        name: *const c_char,
+        signature: *const c_char,
+        is_static: c_int,
+        return_kind: c_char,
+        user_data: *mut c_void,
+        callback: Option<MethodCallback>,
+        drop: Option<MethodDrop>,
+    ) -> Jint;
+
+    pub fn usagi_set_error(message: *const c_char);
+
     pub fn usagi_call_method(
         class_object: *const UsagiObject,
         receiver: *const UsagiObject,
@@ -83,9 +212,6 @@ unsafe extern "C" {
         out_object: *mut *mut UsagiObject,
     ) -> Jint;
 
-    pub fn usagi_test_register_add(vm: *mut UsagiVm) -> Jint;
-    pub fn usagi_test_register_fail(vm: *mut UsagiVm) -> Jint;
-
     pub fn usagi_last_error() -> *const c_char;
 }
 
@@ -96,16 +222,15 @@ mod tests {
     #[test]
     fn creates_and_destroys_vm() {
         let vm = Vm::new().expect("VM creation should succeed");
-
-        vm.get_jni_env()
-            .expect("JNI environment should be available");
+        let _env = vm.env().expect("JNI environment should be available");
     }
 
     #[test]
     fn finds_builtin_string_class() {
         let vm = Vm::new().expect("VM creation should succeed");
+        let env = vm.env().expect("JNI env");
 
-        let class = vm
+        let class = env
             .find_class("java/lang/String")
             .expect("string class lookup should succeed");
 
@@ -115,9 +240,10 @@ mod tests {
     #[test]
     fn roundtrips_unicode_and_embedded_nul() {
         let vm = Vm::new().expect("VM creation should succeed");
+        let env = vm.env().expect("JNI env");
         let original = "Hello\0世界🦀";
 
-        let java_string = vm
+        let java_string = env
             .new_string(original)
             .expect("string creation should succeed");
 
@@ -130,8 +256,9 @@ mod tests {
     #[test]
     fn roundtrips_empty_string() {
         let vm = Vm::new().expect("VM creation should succeed");
+        let env = vm.env().expect("JNI env");
 
-        let java_string = vm.new_string("").expect("empty string creation");
+        let java_string = env.new_string("").expect("empty string creation");
 
         assert_eq!(java_string.to_string_lossy().expect("conversion"), "");
     }
@@ -139,18 +266,20 @@ mod tests {
     #[test]
     fn rejects_invalid_class_names() {
         let vm = Vm::new().expect("VM creation should succeed");
+        let env = vm.env().expect("JNI env");
 
-        assert!(vm.find_class("java\0/lang/String").is_err());
-        assert!(vm.find_class("").is_err());
+        assert!(env.find_class("java\0/lang/String").is_err());
+        assert!(env.find_class("").is_err());
     }
 
     #[test]
     fn survives_many_strings() {
         let vm = Vm::new().expect("VM creation should succeed");
+        let env = vm.env().expect("JNI env");
 
         for i in 0..10_000 {
             let text = format!("string {i}");
-            let java_string = vm.new_string(&text).expect("string creation");
+            let java_string = env.new_string(&text).expect("string creation");
 
             assert_eq!(java_string.to_string_lossy().expect("conversion"), text);
         }
@@ -161,8 +290,13 @@ mod tests {
         let first = Vm::new().expect("first VM");
         let second = Vm::new().expect("second VM");
 
-        let a = first.new_string("first").expect("string in first VM");
-        let b = second.new_string("second").expect("string in second VM");
+        let first_env = first.env().expect("first env");
+        let second_env = second.env().expect("second env");
+
+        let a = first_env.new_string("first").expect("string in first VM");
+        let b = second_env
+            .new_string("second")
+            .expect("string in second VM");
 
         assert_eq!(a.to_string_lossy().expect("conversion"), "first");
         assert_eq!(b.to_string_lossy().expect("conversion"), "second");
@@ -171,8 +305,9 @@ mod tests {
     #[test]
     fn unknown_class_is_created_on_demand() {
         let vm = Vm::new().expect("VM creation should succeed");
+        let env = vm.env().expect("JNI env");
 
         // libjnivm creates classes on demand instead of failing
-        assert!(vm.find_class("does/not/Exist").is_ok());
+        assert!(env.find_class("does/not/Exist").is_ok());
     }
 }
