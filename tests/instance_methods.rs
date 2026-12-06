@@ -91,7 +91,11 @@ fn instance_methods_receive_this_and_access_rust_data() {
 
     assert!(add.call(None, &[Value::Int(1)]).is_err());
     let wrong = env.new_string("not a counter").unwrap();
-    assert!(add.call(Some(wrong.as_object()), &[Value::Int(1)]).is_err());
+    let wrong_err = add
+        .call(Some(wrong.as_object()), &[Value::Int(1)])
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(wrong_err.operation(), "method call");
 
     assert!(
         cls.register_method("<init>", "()V", |_, _, _| Ok(Value::Void))

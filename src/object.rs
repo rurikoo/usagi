@@ -17,7 +17,7 @@ use crate::{
     error::Error,
     ffi,
     string::JavaString,
-    vm::{Vm, VmInner, encode_modified_utf8},
+    vm::{Vm, VmInner, decode_modified_utf8, encode_modified_utf8},
 };
 
 struct RustData(Box<dyn Any + Send + Sync>);
@@ -101,11 +101,9 @@ impl<'env> Object<'env> {
             if ptr.is_null() {
                 None
             } else {
-                Some(
-                    unsafe { CStr::from_ptr(ptr) }
-                        .to_string_lossy()
-                        .into_owned(),
-                )
+                Some(decode_modified_utf8(
+                    unsafe { CStr::from_ptr(ptr) }.to_bytes(),
+                ))
             }
         } else {
             None
@@ -116,11 +114,9 @@ impl<'env> Object<'env> {
             if ptr.is_null() {
                 None
             } else {
-                Some(
-                    unsafe { CStr::from_ptr(ptr) }
-                        .to_string_lossy()
-                        .into_owned(),
-                )
+                Some(decode_modified_utf8(
+                    unsafe { CStr::from_ptr(ptr) }.to_bytes(),
+                ))
             }
         } else {
             None
@@ -156,11 +152,16 @@ impl<'env> Object<'env> {
 
     /// returns the Rust data attached with Env::new_object_with_data, or None if absent or a different type
     pub fn downcast_ref<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
-        let ptr = unsafe { ffi::usagi_object_get_data(self.inner.raw.as_ptr().cast_const()) };
+        let ptr = unsafe {
+            ffi::usagi_object_get_data_for_drop(
+                self.inner.raw.as_ptr().cast_const(),
+                Some(drop_rust_data),
+            )
+        };
         if ptr.is_null() {
             return None;
         }
-        // this handle's JNI global reference keeps DataObject alive, and DataObject never mutates its data pointer
+        // only payloads registered with drop_rust_data hold RustData; this handle's JNI global reference keeps it alive
         let holder = unsafe { &*ptr.cast::<RustData>() };
         holder.0.downcast_ref::<T>()
     }
@@ -403,5 +404,32 @@ mod tests {
         drop(bound);
 
         std::thread::spawn(move || drop(global)).join().unwrap();
+    }
+
+    #[test]
+    fn downcast_ref_ignores_non_rust_native_data_payload() {
+        use std::ffi::c_void;
+
+        unsafe extern "C" fn foreign_drop(ptr: *mut c_void) {
+            drop(unsafe { Box::from_raw(ptr.cast::<u64>()) });
+        }
+
+        let vm = Vm::new().unwrap();
+        let env = vm.env().unwrap();
+        let cls = env.define_class("usagi/ForeignData").unwrap();
+        let raw_payload = Box::into_raw(Box::new(0xDEAD_BEEF_u64)).cast::<c_void>();
+
+        let raw_obj = unsafe {
+            crate::ffi::usagi_vm_alloc_object(
+                vm.raw_ptr(),
+                cls.as_object().raw().as_ptr().cast_const(),
+                raw_payload,
+                Some(foreign_drop),
+            )
+        };
+        let obj = super::Object::from_raw(Arc::clone(vm.inner()), raw_obj, "test", "alloc failed")
+            .unwrap();
+
+        assert!(obj.downcast_ref::<u64>().is_none());
     }
 }

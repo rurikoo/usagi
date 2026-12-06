@@ -73,7 +73,7 @@ bool object_assignable_to_class(JNIEnv *env, jobject obj, jclass target) {
       return true;
     }
   }
-  return env->IsInstanceOf(obj, target) != JNI_FALSE;
+  return usagi::is_instance_of_safe(env, obj, target);
 }
 
 } // namespace

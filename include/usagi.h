@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+#define USAGI_ABI_VERSION 2
+
 typedef struct UsagiVm UsagiVm;
 typedef struct UsagiObject UsagiObject;
 
@@ -97,11 +99,19 @@ UsagiObject *usagi_wrap_jobject(UsagiVm *vm, JNIEnv *env, jobject ref,
 
 /* object allocation, constructors, and attached Rust data */
 typedef void (*UsagiDataDrop)(void *data);
+/* allocates an instance of class_object with optional opaque data
+   when drop is non-NULL, takes ownership of data on both success and failure
+   (calling drop(data) before returning NULL on error); when drop is NULL,
+   the caller retains ownership of data */
 UsagiObject *usagi_vm_alloc_object(UsagiVm *vm, const UsagiObject *class_object,
                                    void *data, UsagiDataDrop drop);
 UsagiObject *usagi_vm_new_object(UsagiVm *vm, const UsagiObject *class_object,
                                  const char *signature, jvalue *args);
 void *usagi_object_get_data(const UsagiObject *object);
+/* returns the attached data pointer only if its drop function equals
+   expected_drop; otherwise returns NULL */
+void *usagi_object_get_data_for_drop(const UsagiObject *object,
+                                     UsagiDataDrop expected_drop);
 
 jint usagi_string_utf16_length(const UsagiObject *object, size_t *out_length);
 
@@ -151,9 +161,11 @@ jint usagi_call_method(const UsagiObject *class_object,
                        jvalue *out_value, int out_object_kind,
                        UsagiObject **out_object);
 
-/* fields */
+/* fields: non-creating lookup that also outputs the declaring class handle
+   when out_declaring_class is non-NULL */
 void *usagi_class_get_field(const UsagiObject *class_object, const char *name,
-                            const char *signature, int is_static);
+                            const char *signature, int is_static,
+                            UsagiObject **out_declaring_class);
 jint usagi_field_get(const UsagiObject *class_object,
                      const UsagiObject *receiver, void *field_id, int is_static,
                      char field_kind, jvalue *out_value, int out_object_kind,
@@ -171,7 +183,8 @@ typedef jint (*UsagiMethodCallback)(void *user_data, JNIEnv *env,
 /* frees user_data; called when the method is replaced or the VM is destroyed */
 typedef void (*UsagiMethodDrop)(void *user_data);
 
-/* registers or replaces a method; takes ownership of user_data on every path */
+/* registers or replaces a method; takes ownership of user_data on every path;
+   fails if the VM is shutting down */
 jint usagi_class_register_method(UsagiObject *class_object, const char *name,
                                  const char *signature, int is_static,
                                  char return_kind, void *user_data,
@@ -179,7 +192,7 @@ jint usagi_class_register_method(UsagiObject *class_object, const char *name,
                                  UsagiMethodDrop drop);
 
 /* registers or replaces a field getter/setter; takes ownership of user_data on
-   every path */
+   every path; fails if the VM is shutting down */
 jint usagi_class_register_field(UsagiObject *class_object, const char *name,
                                 const char *signature, int is_static,
                                 int is_setter, char field_kind, void *user_data,

@@ -27,12 +27,9 @@ fn static_and_instance_fields_support_all_types_inheritance_and_cleanup() {
         let sdk = Arc::new(AtomicI32::new(33));
         let sdk_g = Arc::clone(&sdk);
         let sdk_s = Arc::clone(&sdk);
-        let captured = build.to_global();
-        let spy = DropSpy(Arc::clone(&drops));
 
         build
             .register_static_field_getter("SDK_INT", "I", move |_env| {
-                let _ = (&captured, &spy);
                 Ok(Value::Int(sdk_g.load(Ordering::SeqCst)))
             })
             .unwrap();
@@ -46,9 +43,30 @@ fn static_and_instance_fields_support_all_types_inheritance_and_cleanup() {
             })
             .unwrap();
 
+        let captured = build.to_global();
+        let spy = DropSpy(Arc::clone(&drops));
+        build
+            .register_static_field_getter("UNREPLACED", "I", move |_env| {
+                let _ = (&captured, &spy);
+                Ok(Value::Int(7))
+            })
+            .unwrap();
+
         build
             .register_static_field_getter("MODEL", "Ljava/lang/String;", |env| {
                 Ok(Value::String(env.new_string("Pixel 8")?))
+            })
+            .unwrap();
+
+        let sink = Arc::new(AtomicI32::new(0));
+        let sink_cb = Arc::clone(&sink);
+        build
+            .register_static_field_setter("WRITE_ONLY", "I", move |_, val| match val {
+                Value::Int(v) => {
+                    sink_cb.store(v, Ordering::SeqCst);
+                    Ok(())
+                }
+                _ => Err(Error::new("setter", "expected int")),
             })
             .unwrap();
 
@@ -64,6 +82,13 @@ fn static_and_instance_fields_support_all_types_inheritance_and_cleanup() {
             Output::String(Some(s)) => assert_eq!(s.to_string_lossy().unwrap(), "Pixel 8"),
             _ => panic!("expected String"),
         }
+        let other_model = env.new_string("Other").unwrap();
+        assert!(model_field.set(None, &Value::String(other_model)).is_err());
+
+        let write_only = build.static_field("WRITE_ONLY", "I").unwrap();
+        assert!(write_only.get(None).is_err());
+        write_only.set(None, &Value::Int(55)).unwrap();
+        assert_eq!(sink.load(Ordering::SeqCst), 55);
 
         struct Metrics {
             density: Mutex<f32>,
@@ -165,10 +190,40 @@ fn static_and_instance_fields_support_all_types_inheritance_and_cleanup() {
         let err = broken.get(None).map(|_| ()).unwrap_err();
         assert_eq!(err.operation(), "java exception");
         assert!(err.message().contains("boom"));
+
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
     }
 
     // dropping the VM releases field callbacks that captured a GlobalRef
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn field_lookup_is_noncreating_and_validates_declaring_class() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+
+    let parent = env.define_class("usagi/FieldParent").unwrap();
+    let child = env.define_class("usagi/FieldChild").unwrap();
+    let unrelated = env.define_class("usagi/FieldUnrelated").unwrap();
+    child.set_superclass(&parent).unwrap();
+
+    // missing lookup on child must not shadow a field later registered on parent
+    assert!(child.field("x", "I").is_err());
+    parent
+        .register_field_getter("x", "I", |_, _| Ok(Value::Int(77)))
+        .unwrap();
+
+    let inherited = child.field("x", "I").unwrap();
+    let child_obj = env.alloc_object(&child).unwrap();
+    assert!(matches!(
+        inherited.get(Some(&child_obj)).unwrap(),
+        Output::Int(77)
+    ));
+
+    // reparenting child breaks inheritance from parent, so the cached field rejects child_obj
+    child.set_superclass(&unrelated).unwrap();
+    assert!(inherited.get(Some(&child_obj)).is_err());
 }
 
 #[test]

@@ -1,6 +1,179 @@
 #include "internal.hpp"
 
+#include <cstring>
+#include <forward_list>
+#include <vector>
+
 namespace usagi {
+
+namespace {
+
+jobject usagi_alloc_object_hook(JNIEnv *env, jclass cl) {
+  if (!env || !cl) {
+    return nullptr;
+  }
+  auto *jenv = jnivm::ENV::FromJNIEnv(env);
+  auto clazz =
+      jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(jenv, cl);
+  if (!clazz ||
+      (!clazz->nativeprefix.empty() && clazz->nativeprefix[0] == '[')) {
+    return nullptr;
+  }
+  std::shared_ptr<jnivm::Object> obj;
+  if (clazz->Instantiate) {
+    obj = clazz->Instantiate(jenv);
+  } else {
+    obj = std::make_shared<jnivm::Object>();
+    obj->clazz = clazz;
+  }
+  if (!obj) {
+    return nullptr;
+  }
+  return jnivm::JNITypes<std::shared_ptr<jnivm::Object>>::ToJNIReturnType(
+      jenv, std::move(obj));
+}
+
+void usagi_delete_global_ref_hook(JNIEnv *env, jobject obj) {
+  if (!env || !obj) {
+    return;
+  }
+  std::shared_ptr<jnivm::Object> keep_alive;
+  try {
+    auto *jenv = jnivm::ENV::FromJNIEnv(env);
+    keep_alive =
+        jnivm::JNITypes<std::shared_ptr<jnivm::Object>>::JNICast(jenv, obj);
+  } catch (...) {
+  }
+  static const auto orig =
+      jnivm::VM::GetNativeInterfaceTemplate<false>().DeleteGlobalRef;
+  orig(env, obj);
+}
+
+jclass usagi_find_class_hook(JNIEnv *env, const char *name) {
+  if (!env || !name) {
+    return nullptr;
+  }
+  auto *jenv = jnivm::ENV::FromJNIEnv(env);
+  auto *vm = jenv->GetVM();
+  std::shared_ptr<jnivm::Class> cl;
+  {
+    std::lock_guard<std::mutex> lock(vm->mtx);
+    cl = jnivm::InternalFindClass(jenv, name, false, true);
+    if (cl) {
+      init_class_hierarchy_locked(vm, cl);
+      if (std::strchr(name, '$')) {
+        for (const auto &kv : vm->classes) {
+          if (kv.second) {
+            init_class_hierarchy_locked(vm, kv.second);
+          }
+        }
+      }
+    }
+  }
+  return jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::ToJNIType(jenv, cl);
+}
+
+jint usagi_attach_current_thread_hook(JavaVM *java_vm, JNIEnv **penv,
+                                      void *args) {
+  auto *vm = dynamic_cast<UsagiJniVm *>(jnivm::VM::FromJavaVM(java_vm));
+  if (!vm || !vm->orig_attach) {
+    return JNI_ERR;
+  }
+  const jint status = vm->orig_attach(java_vm, penv, args);
+  if (status == JNI_OK) {
+    std::lock_guard<std::mutex> lock(vm->threads_mtx);
+    vm->attached_threads.insert(std::this_thread::get_id());
+  }
+  return status;
+}
+
+jint usagi_get_env_hook(JavaVM *java_vm, void **penv, jint version) {
+  if (penv) {
+    *penv = nullptr;
+  }
+  auto *vm = dynamic_cast<UsagiJniVm *>(jnivm::VM::FromJavaVM(java_vm));
+  if (!vm || !vm->orig_get_env) {
+    return JNI_ERR;
+  }
+  {
+    std::lock_guard<std::mutex> lock(vm->threads_mtx);
+    if (vm->attached_threads.find(std::this_thread::get_id()) ==
+        vm->attached_threads.end()) {
+      return JNI_EDETACHED;
+    }
+  }
+  return vm->orig_get_env(java_vm, penv, version);
+}
+
+jint usagi_detach_current_thread_hook(JavaVM *java_vm) {
+  auto *base_vm = jnivm::VM::FromJavaVM(java_vm);
+  auto *vm = dynamic_cast<UsagiJniVm *>(base_vm);
+  if (!vm || !vm->orig_detach) {
+    return JNI_ERR;
+  }
+
+  bool was_attached = false;
+  {
+    std::lock_guard<std::mutex> lock(vm->threads_mtx);
+    was_attached = vm->attached_threads.erase(std::this_thread::get_id()) > 0;
+  }
+  if (!was_attached) {
+    return JNI_OK;
+  }
+
+  // Drain thread-local references before orig_detach locks VM::mtx so
+  // ~DataObject (which may drop Rust GlobalRefs) never runs under VM::mtx.
+#ifdef EnableJNIVMGC
+  std::forward_list<std::vector<std::shared_ptr<jnivm::Object>>> drained;
+  JNIEnv *raw_env = nullptr;
+  if (vm->orig_get_env &&
+      vm->orig_get_env(java_vm, reinterpret_cast<void **>(&raw_env),
+                       JNI_VERSION_1_6) == JNI_OK &&
+      raw_env) {
+    auto *jenv = jnivm::ENV::FromJNIEnv(raw_env);
+    drained.swap(jenv->localframe);
+    jenv->localframe.emplace_front();
+  }
+#endif
+  return vm->orig_detach(java_vm);
+}
+
+} // namespace
+
+UsagiJniVm::UsagiJniVm() : jnivm::VM(true) {
+  JNIInvokeInterface ii = *GetJavaVM()->functions;
+  orig_attach = ii.AttachCurrentThread;
+  orig_detach = ii.DetachCurrentThread;
+  orig_get_env = ii.GetEnv;
+  ii.AttachCurrentThread = usagi_attach_current_thread_hook;
+  ii.AttachCurrentThreadAsDaemon = usagi_attach_current_thread_hook;
+  ii.GetEnv = usagi_get_env_hook;
+  ii.DetachCurrentThread = usagi_detach_current_thread_hook;
+  OverrideJNIInvokeInterface(ii);
+
+  AddHook([](JNINativeInterface &ni) {
+    ni.AllocObject = usagi_alloc_object_hook;
+    ni.DeleteGlobalRef = usagi_delete_global_ref_hook;
+    ni.FindClass = usagi_find_class_hook;
+  });
+
+  initialize();
+  attached_threads.insert(std::this_thread::get_id());
+  auto it = classes.find("java/lang/Object");
+  if (it != classes.end()) {
+    object_class = it->second;
+  }
+  for (const auto &kv : classes) {
+    if (kv.second) {
+      init_class_hierarchy_locked(this, kv.second);
+    }
+  }
+}
+
+UsagiJniVm::~UsagiJniVm() {
+  clear_registered_methods_for_vm(this, true);
+  clear_class_hierarchies_for_vm(this);
+}
 
 JNIEnv *current_env(const std::shared_ptr<jnivm::VM> &vm) {
   if (!vm) {
@@ -35,63 +208,13 @@ JNIEnv *current_env(UsagiVm *vm) {
 
 } // namespace usagi
 
-namespace {
-
-jobject usagi_alloc_object_hook(JNIEnv *env, jclass cl) {
-  if (!env || !cl) {
-    return nullptr;
-  }
-  auto *jenv = jnivm::ENV::FromJNIEnv(env);
-  auto clazz =
-      jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(jenv, cl);
-  if (!clazz || (!clazz->nativeprefix.empty() && clazz->nativeprefix[0] == '[')) {
-    return nullptr;
-  }
-  std::shared_ptr<jnivm::Object> obj;
-  if (clazz->Instantiate) {
-    obj = clazz->Instantiate(jenv);
-  } else {
-    obj = std::make_shared<jnivm::Object>();
-    obj->clazz = clazz;
-  }
-  if (!obj) {
-    return nullptr;
-  }
-  return jnivm::JNITypes<std::shared_ptr<jnivm::Object>>::ToJNIReturnType(
-      jenv, std::move(obj));
-}
-
-void usagi_delete_global_ref_hook(JNIEnv *env, jobject obj) {
-  if (!env || !obj) {
-    return;
-  }
-  std::shared_ptr<jnivm::Object> keep_alive;
-  try {
-    auto *jenv = jnivm::ENV::FromJNIEnv(env);
-    keep_alive =
-        jnivm::JNITypes<std::shared_ptr<jnivm::Object>>::JNICast(jenv, obj);
-  } catch (...) {
-  }
-  static const auto orig =
-      jnivm::VM::GetNativeInterfaceTemplate<false>().DeleteGlobalRef;
-  orig(env, obj);
-}
-
-} // namespace
-
 extern "C" {
 
 UsagiVm *usagi_vm_create(void) {
   return usagi::catch_to_ptr<UsagiVm>(
       []() -> UsagiVm * {
         auto handle = std::make_unique<UsagiVm>();
-        auto vm = std::make_shared<jnivm::VM>(true);
-        vm->AddHook([](JNINativeInterface &ni) {
-          ni.AllocObject = usagi_alloc_object_hook;
-          ni.DeleteGlobalRef = usagi_delete_global_ref_hook;
-        });
-        vm->initialize();
-        handle->inner = std::move(vm);
+        handle->inner = std::make_shared<usagi::UsagiJniVm>();
         usagi::clear_error();
         return handle.release();
       },
@@ -103,8 +226,7 @@ void usagi_vm_shutdown(UsagiVm *vm) {
   if (!vm || !vm->inner) {
     return;
   }
-  usagi::clear_registered_methods(vm->inner);
-  usagi::clear_class_hierarchies(vm->inner);
+  usagi::clear_registered_methods_for_vm(vm->inner.get(), false);
 }
 
 JavaVM *usagi_vm_get_java_vm(UsagiVm *vm) {

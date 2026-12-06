@@ -140,3 +140,68 @@ fn object_allocation_constructors_and_rust_data_lifecycle() {
     let doomed = env.new_object_with_data(&cls, PanicDrop).unwrap();
     drop(doomed);
 }
+
+#[test]
+fn supplementary_unicode_class_name_roundtrips_and_constructs() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+
+    let cls = env.define_class("pkg/\u{10400}").unwrap();
+    assert_eq!(cls.name(), "pkg/\u{10400}");
+
+    let cls_global = cls.to_global();
+    cls.register_constructor("(I)V", move |env, args| match args {
+        [Value::Int(n)] => {
+            let c = cls_global.as_class(env)?;
+            env.new_object_with_data(&c, *n)
+        }
+        _ => Err(Error::new("ctor", "expected int")),
+    })
+    .unwrap();
+
+    let obj = env.new_object(&cls, "(I)V", &[Value::Int(123)]).unwrap();
+    assert_eq!(obj.downcast_ref::<i32>(), Some(&123));
+}
+
+#[test]
+fn detaching_worker_with_local_only_data_object_does_not_deadlock() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    struct LocalHolder {
+        held: GlobalRef,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for LocalHolder {
+        fn drop(&mut self) {
+            let _ = &self.held;
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let vm = Arc::new(Vm::new().unwrap());
+    let env = vm.env().unwrap();
+    let cls = env.define_class("usagi/LocalOnly").unwrap();
+    let cls_global = cls.to_global();
+    let held_str = env.new_string("held").unwrap().into_global();
+
+    let vm_worker = Arc::clone(&vm);
+    let drops_worker = Arc::clone(&drops);
+    std::thread::spawn(move || {
+        let guard = vm_worker.attach_current_thread().unwrap();
+        let worker_cls = cls_global.as_class(&guard).unwrap();
+        let obj = guard
+            .new_object_with_data(
+                &worker_cls,
+                LocalHolder {
+                    held: held_str,
+                    drops: drops_worker,
+                },
+            )
+            .unwrap();
+        let _local = guard.to_local_ref(&obj).unwrap();
+        drop(obj);
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}

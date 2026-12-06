@@ -7,7 +7,10 @@
 
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_set>
 
 struct UsagiVm {
   std::shared_ptr<jnivm::VM> inner;
@@ -21,9 +24,23 @@ struct UsagiObject {
   std::string array_element_class;
   std::string class_name;
   void *rust_data = nullptr;
+  UsagiDataDrop rust_data_drop = nullptr;
 };
 
 namespace usagi {
+
+struct UsagiJniVm : public jnivm::VM {
+  std::shared_ptr<jnivm::Class> object_class;
+  std::mutex hierarchy_mutation_mtx;
+  std::mutex threads_mtx;
+  std::unordered_set<std::thread::id> attached_threads;
+  jint (*orig_attach)(JavaVM *, JNIEnv **, void *) = nullptr;
+  jint (*orig_detach)(JavaVM *) = nullptr;
+  jint (*orig_get_env)(JavaVM *, void **, jint) = nullptr;
+
+  UsagiJniVm();
+  ~UsagiJniVm();
+};
 
 struct DataObject : public jnivm::Object {
   void *data = nullptr;
@@ -52,12 +69,20 @@ JNIEnv *current_env(const std::shared_ptr<jnivm::VM> &vm);
 JNIEnv *current_env(UsagiVm *vm);
 
 bool take_exception(JNIEnv *env) noexcept;
+bool is_instance_of_safe(JNIEnv *env, jobject obj, jclass cls);
+std::shared_ptr<jnivm::Class>
+find_class_no_create(const std::shared_ptr<jnivm::VM> &vm,
+                     const char *class_name);
 
 UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
                                 JNIEnv *env, jobject ref,
                                 UsagiObjectKind expected_kind);
-void clear_registered_methods(const std::shared_ptr<jnivm::VM> &vm) noexcept;
-void clear_class_hierarchies(const std::shared_ptr<jnivm::VM> &vm) noexcept;
+void init_class_hierarchy_locked(jnivm::VM *vm,
+                                 const std::shared_ptr<jnivm::Class> &cl);
+void clear_registered_methods_for_vm(const jnivm::VM *vm,
+                                     bool erasing_vm) noexcept;
+void clear_class_hierarchies_for_vm(const jnivm::VM *vm) noexcept;
+bool field_has_accessor(const jnivm::Field *field, bool is_setter) noexcept;
 
 struct LocalRefGuard {
   JNIEnv *env;

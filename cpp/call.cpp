@@ -1,5 +1,40 @@
 #include "internal.hpp"
 
+#include <unordered_set>
+
+namespace {
+
+jnivm::Method *resolve_virtual_in_hierarchy(
+    jnivm::ENV *jenv, const std::shared_ptr<jnivm::Class> &cl,
+    const jnivm::Method *target,
+    std::unordered_set<const jnivm::Class *> &visited) {
+  if (!cl || !target || !visited.insert(cl.get()).second) {
+    return nullptr;
+  }
+  std::function<std::vector<std::shared_ptr<jnivm::Class>>(jnivm::ENV *)> bases;
+  {
+    std::lock_guard<std::mutex> lock(cl->mtx);
+    for (const auto &m : cl->methods) {
+      if (m && !m->_static && m->nativehandle && m->name == target->name &&
+          m->signature == target->signature) {
+        return m.get();
+      }
+    }
+    bases = cl->baseclasses;
+  }
+  if (bases) {
+    for (const auto &base : bases(jenv)) {
+      if (auto *found =
+              resolve_virtual_in_hierarchy(jenv, base, target, visited)) {
+        return found;
+      }
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
 extern "C" {
 
 void *usagi_class_get_method(const UsagiObject *class_object, const char *name,
@@ -95,13 +130,27 @@ jint usagi_call_method(const UsagiObject *class_object,
           }
 
           if (class_object->class_name != "java/lang/Object" &&
-              !env->IsInstanceOf(receiver->global_ref, cls)) {
+              !usagi::is_instance_of_safe(env, receiver->global_ref, cls)) {
             usagi::set_error(
                 "receiver is not an instance of the method's class");
             return USAGI_ERROR;
           }
 
           self = receiver->global_ref;
+          auto *jenv = jnivm::ENV::FromJNIEnv(env);
+          auto recv_obj =
+              jnivm::JNITypes<std::shared_ptr<jnivm::Object>>::JNICast(jenv,
+                                                                       self);
+          if (recv_obj) {
+            if (auto recv_cls = recv_obj->getClassInternal(jenv)) {
+              std::unordered_set<const jnivm::Class *> visited;
+              if (auto *resolved = resolve_virtual_in_hierarchy(
+                      jenv, recv_cls, static_cast<const jnivm::Method *>(method_id),
+                      visited)) {
+                mid = reinterpret_cast<jmethodID>(resolved);
+              }
+            }
+          }
         }
 
         jobject result = nullptr;

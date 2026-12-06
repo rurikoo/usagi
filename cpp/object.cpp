@@ -60,41 +60,25 @@ bool has_base_class_safe(jnivm::ENV *jenv, const jnivm::Class *cur,
 }
 
 std::shared_ptr<ClassHierarchy>
-get_or_create_hierarchy(const std::shared_ptr<jnivm::VM> &vm,
-                        const std::shared_ptr<jnivm::Class> &cl,
-                        jnivm::ENV *jenv) {
-  auto obj_cls = jenv->GetClass("java/lang/Object");
-  std::shared_ptr<ClassHierarchy> h;
-  bool created = false;
-  {
-    std::lock_guard<std::mutex> lock(hierarchies_mtx);
-    auto &cls_map = vm_hierarchies[vm.get()];
-    auto it = cls_map.find(cl.get());
-    if (it != cls_map.end()) {
-      h = it->second;
-    } else {
-      h = std::make_shared<ClassHierarchy>();
-      h->super = obj_cls;
-      cls_map.emplace(cl.get(), h);
-      created = true;
-    }
+find_hierarchy(const jnivm::VM *vm, const jnivm::Class *cl) {
+  std::lock_guard<std::mutex> lock(hierarchies_mtx);
+  auto vit = vm_hierarchies.find(vm);
+  if (vit == vm_hierarchies.end()) {
+    return nullptr;
   }
-  if (created) {
-    std::lock_guard<std::mutex> clock(cl->mtx);
-    cl->baseclasses = [h](jnivm::ENV *) {
-      std::lock_guard<std::mutex> hlock(h->mtx);
-      std::vector<std::shared_ptr<jnivm::Class>> out;
-      out.reserve(1 + h->interfaces.size());
-      out.push_back(h->super.lock());
-      for (const auto &w : h->interfaces) {
-        if (auto iface = w.lock()) {
-          out.push_back(std::move(iface));
-        }
-      }
-      return out;
-    };
+  auto cit = vit->second.find(cl);
+  return cit == vit->second.end() ? nullptr : cit->second;
+}
+
+std::shared_ptr<ClassHierarchy>
+ensure_hierarchy_unlocked(const std::shared_ptr<jnivm::VM> &vm,
+                          const std::shared_ptr<jnivm::Class> &cl) {
+  if (auto h = find_hierarchy(vm.get(), cl.get())) {
+    return h;
   }
-  return h;
+  std::lock_guard<std::mutex> vlock(vm->mtx);
+  init_class_hierarchy_locked(vm.get(), cl);
+  return find_hierarchy(vm.get(), cl.get());
 }
 
 UsagiArrayKind detect_array_kind(jnivm::Object *obj) noexcept {
@@ -151,6 +135,7 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
   std::string array_element_class;
   std::string class_name;
   void *rust_data = nullptr;
+  UsagiDataDrop rust_data_drop = nullptr;
 
   if (auto *cls = dynamic_cast<jnivm::Class *>(unpacked.get())) {
     actual_kind = USAGI_OBJECT_KIND_CLASS;
@@ -173,6 +158,7 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
     }
   } else if (auto *data_obj = dynamic_cast<DataObject *>(unpacked.get())) {
     rust_data = data_obj->data;
+    rust_data_drop = data_obj->drop_fn;
   }
 
   if (expected_kind == USAGI_OBJECT_KIND_CLASS &&
@@ -207,15 +193,78 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
   handle->array_element_class = std::move(array_element_class);
   handle->class_name = std::move(class_name);
   handle->rust_data = rust_data;
+  handle->rust_data_drop = rust_data_drop;
   return handle.release();
 }
 
-void clear_class_hierarchies(const std::shared_ptr<jnivm::VM> &vm) noexcept {
+bool is_instance_of_safe(JNIEnv *env, jobject obj, jclass cls) {
+  if (!env || !obj || !cls) {
+    return false;
+  }
+  jclass obj_cls = env->GetObjectClass(obj);
+  if (!obj_cls) {
+    return false;
+  }
+  LocalRefGuard guard{env, obj_cls};
+  return env->IsAssignableFrom(obj_cls, cls) != JNI_FALSE;
+}
+
+std::shared_ptr<jnivm::Class>
+find_class_no_create(const std::shared_ptr<jnivm::VM> &vm,
+                     const char *class_name) {
+  if (!vm || !class_name || class_name[0] == '\0') {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(vm->mtx);
+  auto it = vm->classes.find(class_name);
+  return it == vm->classes.end() ? nullptr : it->second;
+}
+
+void init_class_hierarchy_locked(jnivm::VM *vm,
+                                 const std::shared_ptr<jnivm::Class> &cl) {
+  if (!vm || !cl) {
+    return;
+  }
+  if (cl->nativeprefix == "java/lang/Object" ||
+      (!cl->nativeprefix.empty() && cl->nativeprefix[0] == '[')) {
+    return;
+  }
+  auto *uvm = dynamic_cast<UsagiJniVm *>(vm);
+  if (!uvm || !uvm->object_class) {
+    return;
+  }
+  std::shared_ptr<ClassHierarchy> h;
+  {
+    std::lock_guard<std::mutex> lock(hierarchies_mtx);
+    auto &cls_map = vm_hierarchies[vm];
+    if (cls_map.find(cl.get()) != cls_map.end()) {
+      return;
+    }
+    h = std::make_shared<ClassHierarchy>();
+    h->super = uvm->object_class;
+    cls_map.emplace(cl.get(), h);
+  }
+  std::lock_guard<std::mutex> clock(cl->mtx);
+  cl->baseclasses = [h](jnivm::ENV *) {
+    std::lock_guard<std::mutex> hlock(h->mtx);
+    std::vector<std::shared_ptr<jnivm::Class>> out;
+    out.reserve(1 + h->interfaces.size());
+    out.push_back(h->super.lock());
+    for (const auto &w : h->interfaces) {
+      if (auto iface = w.lock()) {
+        out.push_back(std::move(iface));
+      }
+    }
+    return out;
+  };
+}
+
+void clear_class_hierarchies_for_vm(const jnivm::VM *vm) noexcept {
   if (!vm) {
     return;
   }
   std::lock_guard<std::mutex> lock(hierarchies_mtx);
-  vm_hierarchies.erase(vm.get());
+  vm_hierarchies.erase(vm);
 }
 
 } // namespace usagi
@@ -333,6 +382,15 @@ void *usagi_object_get_data(const UsagiObject *object) {
   return object ? object->rust_data : nullptr;
 }
 
+void *usagi_object_get_data_for_drop(const UsagiObject *object,
+                                     UsagiDataDrop expected_drop) {
+  if (!object || !object->rust_data ||
+      object->rust_data_drop != expected_drop) {
+    return nullptr;
+  }
+  return object->rust_data;
+}
+
 jint usagi_object_is_instance_of(const UsagiObject *object,
                                  const UsagiObject *class_object,
                                  int *out_is_instance) {
@@ -362,8 +420,8 @@ jint usagi_object_is_instance_of(const UsagiObject *object,
           *out_is_instance = 1;
         } else {
           *out_is_instance =
-              env->IsInstanceOf(
-                  object->global_ref,
+              usagi::is_instance_of_safe(
+                  env, object->global_ref,
                   static_cast<jclass>(class_object->global_ref))
                   ? 1
                   : 0;
@@ -490,13 +548,23 @@ jint usagi_class_set_superclass(UsagiObject *class_object,
           usagi::set_error("class cannot extend itself");
           return USAGI_ERROR;
         }
+        auto *uvm = dynamic_cast<usagi::UsagiJniVm *>(class_object->owner.get());
+        if (!uvm) {
+          usagi::set_error("invalid VM instance");
+          return USAGI_ERROR;
+        }
+        std::lock_guard<std::mutex> mlock(uvm->hierarchy_mutation_mtx);
         std::unordered_set<const jnivm::Class *> visited;
         if (usagi::has_base_class_safe(jenv, sup.get(), cl.get(), visited)) {
           usagi::set_error("inheritance cycle detected");
           return USAGI_ERROR;
         }
 
-        auto h = usagi::get_or_create_hierarchy(class_object->owner, cl, jenv);
+        auto h = usagi::ensure_hierarchy_unlocked(class_object->owner, cl);
+        if (!h) {
+          usagi::set_error("failed to resolve class hierarchy");
+          return USAGI_ERROR;
+        }
         {
           std::lock_guard<std::mutex> hlock(h->mtx);
           h->super = sup;
@@ -553,23 +621,42 @@ jint usagi_class_add_interface(UsagiObject *class_object,
           usagi::set_error("class cannot implement itself");
           return USAGI_ERROR;
         }
+        auto *uvm = dynamic_cast<usagi::UsagiJniVm *>(class_object->owner.get());
+        if (!uvm) {
+          usagi::set_error("invalid VM instance");
+          return USAGI_ERROR;
+        }
+        std::lock_guard<std::mutex> mlock(uvm->hierarchy_mutation_mtx);
         std::unordered_set<const jnivm::Class *> visited;
         if (usagi::has_base_class_safe(jenv, iface.get(), cl.get(), visited)) {
           usagi::set_error("inheritance cycle detected");
           return USAGI_ERROR;
         }
 
-        auto h = usagi::get_or_create_hierarchy(class_object->owner, cl, jenv);
+        auto h = usagi::ensure_hierarchy_unlocked(class_object->owner, cl);
+        if (!h) {
+          usagi::set_error("failed to resolve class hierarchy");
+          return USAGI_ERROR;
+        }
         {
           std::lock_guard<std::mutex> hlock(h->mtx);
+          bool already_present = false;
           h->interfaces.erase(
               std::remove_if(h->interfaces.begin(), h->interfaces.end(),
-                             [&iface](const std::weak_ptr<jnivm::Class> &w) {
+                             [&](const std::weak_ptr<jnivm::Class> &w) {
                                auto locked = w.lock();
-                               return !locked || locked == iface;
+                               if (!locked) {
+                                 return true;
+                               }
+                               if (locked == iface) {
+                                 already_present = true;
+                               }
+                               return false;
                              }),
               h->interfaces.end());
-          h->interfaces.push_back(iface);
+          if (!already_present) {
+            h->interfaces.push_back(iface);
+          }
         }
         usagi::clear_error();
         return USAGI_OK;
@@ -782,15 +869,18 @@ jint usagi_object_is_instance_of_name(const UsagiObject *object,
         if (!env) {
           return USAGI_ERROR;
         }
-        jclass target = env->FindClass(class_name);
-        if (!target) {
-          usagi::take_exception(env);
-          usagi::set_error("FindClass returned null");
-          return USAGI_ERROR;
+        auto target_cl = usagi::find_class_no_create(object->owner, class_name);
+        if (!target_cl) {
+          *out_is_instance = 0;
+          usagi::clear_error();
+          return USAGI_OK;
         }
+        auto *jenv = jnivm::ENV::FromJNIEnv(env);
+        jclass target = jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::ToJNIType(
+            jenv, target_cl);
         usagi::LocalRefGuard target_guard{env, target};
         *out_is_instance =
-            env->IsInstanceOf(object->global_ref, target) ? 1 : 0;
+            usagi::is_instance_of_safe(env, object->global_ref, target) ? 1 : 0;
         usagi::clear_error();
         return USAGI_OK;
       },
@@ -816,19 +906,20 @@ jint usagi_class_is_assignable_from_names(const UsagiObject *object,
         if (!env) {
           return USAGI_ERROR;
         }
-        jclass sub = env->FindClass(sub_class_name);
-        if (!sub) {
-          usagi::take_exception(env);
-          usagi::set_error("FindClass returned null");
-          return USAGI_ERROR;
+        auto sub_cl = usagi::find_class_no_create(object->owner, sub_class_name);
+        auto sup_cl =
+            usagi::find_class_no_create(object->owner, super_class_name);
+        if (!sub_cl || !sup_cl) {
+          *out_is_assignable = 0;
+          usagi::clear_error();
+          return USAGI_OK;
         }
+        auto *jenv = jnivm::ENV::FromJNIEnv(env);
+        jclass sub =
+            jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::ToJNIType(jenv, sub_cl);
         usagi::LocalRefGuard sub_guard{env, sub};
-        jclass sup = env->FindClass(super_class_name);
-        if (!sup) {
-          usagi::take_exception(env);
-          usagi::set_error("FindClass returned null");
-          return USAGI_ERROR;
-        }
+        jclass sup =
+            jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::ToJNIType(jenv, sup_cl);
         usagi::LocalRefGuard sup_guard{env, sup};
         *out_is_assignable = env->IsAssignableFrom(sub, sup) ? 1 : 0;
         usagi::clear_error();

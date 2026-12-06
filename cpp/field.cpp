@@ -1,9 +1,54 @@
 #include "internal.hpp"
 
+#include <unordered_set>
+
+namespace {
+
+struct FoundField {
+  std::shared_ptr<jnivm::Class> declaring_class;
+  jnivm::Field *field = nullptr;
+};
+
+FoundField find_field_no_create(
+    jnivm::ENV *jenv, const std::shared_ptr<jnivm::Class> &cl, const char *name,
+    const char *signature, bool is_static,
+    std::unordered_set<const jnivm::Class *> &visited) {
+  if (!cl || !visited.insert(cl.get()).second) {
+    return {};
+  }
+  std::function<std::vector<std::shared_ptr<jnivm::Class>>(jnivm::ENV *)> bases;
+  {
+    std::lock_guard<std::mutex> lock(cl->mtx);
+    for (const auto &f : cl->fields) {
+      if (f && f->_static == is_static && f->name == name &&
+          f->type == signature) {
+        return {cl, f.get()};
+      }
+    }
+    bases = cl->baseclasses;
+  }
+  if (bases) {
+    for (const auto &base : bases(jenv)) {
+      auto found =
+          find_field_no_create(jenv, base, name, signature, is_static, visited);
+      if (found.field) {
+        return found;
+      }
+    }
+  }
+  return {};
+}
+
+} // namespace
+
 extern "C" {
 
 void *usagi_class_get_field(const UsagiObject *class_object, const char *name,
-                            const char *signature, int is_static) {
+                            const char *signature, int is_static,
+                            UsagiObject **out_declaring_class) {
+  if (out_declaring_class) {
+    *out_declaring_class = nullptr;
+  }
   return usagi::catch_to_ptr<void>(
       [&]() -> void * {
         if (!usagi::valid_object(class_object)) {
@@ -21,16 +66,41 @@ void *usagi_class_get_field(const UsagiObject *class_object, const char *name,
         if (!env) {
           return nullptr;
         }
-        jclass cls = static_cast<jclass>(class_object->global_ref);
-        jfieldID id = is_static ? env->GetStaticFieldID(cls, name, signature)
-                                : env->GetFieldID(cls, name, signature);
-        if (!id) {
-          usagi::take_exception(env);
-          usagi::set_error("field lookup returned null");
+        auto *jenv = jnivm::ENV::FromJNIEnv(env);
+        auto cl = jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(
+            jenv, static_cast<jclass>(class_object->global_ref));
+        if (!cl) {
+          usagi::set_error("jnivm could not resolve class");
           return nullptr;
         }
+
+        std::unordered_set<const jnivm::Class *> visited;
+        auto found = find_field_no_create(jenv, cl, name, signature,
+                                          is_static != 0, visited);
+        if (!found.field || !found.declaring_class) {
+          usagi::set_error("field not found");
+          return nullptr;
+        }
+
+        if (out_declaring_class) {
+          jclass decl_local =
+              jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::ToJNIType(
+                  jenv, found.declaring_class);
+          if (!decl_local) {
+            usagi::set_error("failed to wrap declaring class");
+            return nullptr;
+          }
+          usagi::LocalRefGuard decl_guard{env, decl_local};
+          UsagiObject *decl_handle = usagi::make_object_handle(
+              class_object->owner, env, decl_local, USAGI_OBJECT_KIND_CLASS);
+          if (!decl_handle) {
+            return nullptr;
+          }
+          *out_declaring_class = decl_handle;
+        }
+
         usagi::clear_error();
-        return reinterpret_cast<void *>(id);
+        return reinterpret_cast<void *>(found.field);
       },
       "unexpected exception during field lookup");
 }
@@ -65,6 +135,12 @@ jint usagi_field_get(const UsagiObject *class_object,
           return USAGI_ERROR;
         }
 
+        auto *field = static_cast<jnivm::Field *>(field_id);
+        if (!usagi::field_has_accessor(field, false)) {
+          usagi::set_error("field has no registered getter");
+          return USAGI_ERROR;
+        }
+
         JNIEnv *env = usagi::current_env(class_object->owner);
         if (!env) {
           return USAGI_ERROR;
@@ -83,9 +159,9 @@ jint usagi_field_get(const UsagiObject *class_object,
             return USAGI_ERROR;
           }
           if (class_object->class_name != "java/lang/Object" &&
-              !env->IsInstanceOf(receiver->global_ref, cls)) {
+              !usagi::is_instance_of_safe(env, receiver->global_ref, cls)) {
             usagi::set_error(
-                "receiver is not an instance of the field's class");
+                "receiver is not an instance of the field's declaring class");
             return USAGI_ERROR;
           }
           self = receiver->global_ref;
@@ -192,6 +268,12 @@ jint usagi_field_set(const UsagiObject *class_object,
           return USAGI_ERROR;
         }
 
+        auto *field = static_cast<jnivm::Field *>(field_id);
+        if (!usagi::field_has_accessor(field, true)) {
+          usagi::set_error("field has no registered setter");
+          return USAGI_ERROR;
+        }
+
         JNIEnv *env = usagi::current_env(class_object->owner);
         if (!env) {
           return USAGI_ERROR;
@@ -210,9 +292,9 @@ jint usagi_field_set(const UsagiObject *class_object,
             return USAGI_ERROR;
           }
           if (class_object->class_name != "java/lang/Object" &&
-              !env->IsInstanceOf(receiver->global_ref, cls)) {
+              !usagi::is_instance_of_safe(env, receiver->global_ref, cls)) {
             usagi::set_error(
-                "receiver is not an instance of the field's class");
+                "receiver is not an instance of the field's declaring class");
             return USAGI_ERROR;
           }
           self = receiver->global_ref;

@@ -154,3 +154,33 @@ pub(crate) fn encode_modified_utf8(value: &str) -> Vec<u8> {
     output.push(0);
     output
 }
+
+pub(crate) fn decode_modified_utf8(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 & 0x80 == 0 {
+            units.push(u16::from(b0));
+            i += 1;
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() && (bytes[i + 1] & 0xC0) == 0x80 {
+            let unit = (u16::from(b0 & 0x1F) << 6) | u16::from(bytes[i + 1] & 0x3F);
+            units.push(unit);
+            i += 2;
+        } else if (b0 & 0xF0) == 0xE0
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] & 0xC0) == 0x80
+            && (bytes[i + 2] & 0xC0) == 0x80
+        {
+            let unit = (u16::from(b0 & 0x0F) << 12)
+                | (u16::from(bytes[i + 1] & 0x3F) << 6)
+                | u16::from(bytes[i + 2] & 0x3F);
+            units.push(unit);
+            i += 3;
+        } else {
+            units.push(0xFFFD);
+            i += 1;
+        }
+    }
+    String::from_utf16_lossy(&units)
+}

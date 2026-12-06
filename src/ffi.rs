@@ -92,6 +92,10 @@ unsafe extern "C" {
     pub fn usagi_object_array_element_class(object: *const UsagiObject) -> *const c_char;
     pub fn usagi_object_class_name(object: *const UsagiObject) -> *const c_char;
     pub fn usagi_object_get_data(object: *const UsagiObject) -> *mut c_void;
+    pub fn usagi_object_get_data_for_drop(
+        object: *const UsagiObject,
+        expected_drop: Option<DataDrop>,
+    ) -> *mut c_void;
     pub fn usagi_object_is_instance_of_name(
         object: *const UsagiObject,
         class_name: *const c_char,
@@ -265,6 +269,7 @@ unsafe extern "C" {
         name: *const c_char,
         signature: *const c_char,
         is_static: c_int,
+        out_declaring_class: *mut *mut UsagiObject,
     ) -> *mut c_void;
 
     pub fn usagi_field_get(

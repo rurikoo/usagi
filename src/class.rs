@@ -517,6 +517,7 @@ impl<'env> Class<'env> {
 
         let name = encode_modified_utf8(name);
         let sig_text = encode_modified_utf8(descriptor);
+        let mut raw_declaring: *mut ffi::UsagiObject = std::ptr::null_mut();
 
         let raw = unsafe {
             ffi::usagi_class_get_field(
@@ -524,17 +525,25 @@ impl<'env> Class<'env> {
                 name.as_ptr().cast(),
                 sig_text.as_ptr().cast(),
                 c_int::from(is_static),
+                &mut raw_declaring,
             )
         };
 
         let id = NonNull::new(raw)
             .ok_or_else(|| Error::from_native("field lookup", "failed to find field"))?;
 
+        let declaring_class = Object::from_raw(
+            Arc::clone(self.object.vm_inner()),
+            raw_declaring,
+            "field lookup",
+            "failed to resolve field declaring class",
+        )?;
+
         Ok(Field {
             id,
             ty,
             is_static,
-            class: self.object.raw(),
+            declaring_class,
             vm: Arc::clone(self.object.vm_inner()),
             _class: PhantomData,
         })

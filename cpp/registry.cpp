@@ -137,6 +137,11 @@ public:
     return prev;
   }
 
+  bool has_callback() noexcept {
+    std::lock_guard<std::mutex> lock(slot_mtx_);
+    return slot_ && slot_->callback;
+  }
+
 #define USAGI_DEFINE_INVOKE(type)                                              \
   type StaticInvoke(jnivm::ENV *jenv, jnivm::Class *, const jvalue *values,    \
                     jnivm::impl::MethodHandleBase<type>) override {            \
@@ -249,6 +254,11 @@ public:
     std::shared_ptr<CallbackSlot> prev = std::move(slot_);
     slot_ = std::move(next);
     return prev;
+  }
+
+  bool has_callback() noexcept {
+    std::lock_guard<std::mutex> lock(slot_mtx_);
+    return slot_ && slot_->callback;
   }
 
 #define USAGI_DEFINE_FIELD(type)                                               \
@@ -393,6 +403,7 @@ void *find_native_in_hierarchy(jnivm::ENV *jenv,
   if (!cl || !visited.insert(cl.get()).second) {
     return nullptr;
   }
+  std::function<std::vector<std::shared_ptr<jnivm::Class>>(jnivm::ENV *)> bases;
   {
     std::lock_guard<std::mutex> lock(cl->mtx);
     for (auto it = cl->methods.rbegin(); it != cl->methods.rend(); ++it) {
@@ -401,9 +412,10 @@ void *find_native_in_hierarchy(jnivm::ENV *jenv,
         return m->native;
       }
     }
+    bases = cl->baseclasses;
   }
-  if (cl->baseclasses) {
-    for (const auto &base : cl->baseclasses(jenv)) {
+  if (bases) {
+    for (const auto &base : bases(jenv)) {
       if (void *fn =
               find_native_in_hierarchy(jenv, base, name, signature, visited)) {
         return fn;
@@ -429,10 +441,19 @@ struct CallbackOwner {
 std::mutex registered_classes_mtx;
 std::unordered_map<const jnivm::VM *, std::vector<std::weak_ptr<jnivm::Class>>>
     registered_classes;
+std::unordered_set<const jnivm::VM *> shutdown_vms;
 
-void track_registered_class(const std::shared_ptr<jnivm::VM> &vm,
+bool vm_is_shut_down(const jnivm::VM *vm) {
+  std::lock_guard<std::mutex> lock(registered_classes_mtx);
+  return shutdown_vms.find(vm) != shutdown_vms.end();
+}
+
+bool track_registered_class(const std::shared_ptr<jnivm::VM> &vm,
                             const std::shared_ptr<jnivm::Class> &cl) {
   std::lock_guard<std::mutex> lock(registered_classes_mtx);
+  if (shutdown_vms.find(vm.get()) != shutdown_vms.end()) {
+    return false;
+  }
   auto &list = registered_classes[vm.get()];
   list.erase(std::remove_if(list.begin(), list.end(),
                             [&cl](const std::weak_ptr<jnivm::Class> &w) {
@@ -441,60 +462,90 @@ void track_registered_class(const std::shared_ptr<jnivm::VM> &vm,
                             }),
              list.end());
   list.push_back(cl);
+  return true;
 }
 
 } // namespace
 
 namespace usagi {
 
-void clear_registered_methods(const std::shared_ptr<jnivm::VM> &vm) noexcept {
+bool field_has_accessor(const jnivm::Field *field, bool is_setter) noexcept {
+  if (!field) {
+    return false;
+  }
+  const auto &handle =
+      is_setter ? field->setnativehandle : field->getnativehandle;
+  if (!handle) {
+    return false;
+  }
+  if (auto ufh = std::dynamic_pointer_cast<UsagiFieldHandle>(handle)) {
+    return ufh->has_callback();
+  }
+  return true;
+}
+
+void clear_registered_methods_for_vm(const jnivm::VM *vm,
+                                     bool erasing_vm) noexcept {
   if (!vm) {
     return;
   }
-  std::vector<std::weak_ptr<jnivm::Class>> classes;
   {
     std::lock_guard<std::mutex> lock(registered_classes_mtx);
-    auto it = registered_classes.find(vm.get());
-    if (it != registered_classes.end()) {
+    shutdown_vms.insert(vm);
+  }
+  for (;;) {
+    std::vector<std::weak_ptr<jnivm::Class>> classes;
+    {
+      std::lock_guard<std::mutex> lock(registered_classes_mtx);
+      auto it = registered_classes.find(vm);
+      if (it == registered_classes.end() || it->second.empty()) {
+        if (it != registered_classes.end()) {
+          registered_classes.erase(it);
+        }
+        if (erasing_vm) {
+          shutdown_vms.erase(vm);
+        }
+        break;
+      }
       classes = std::move(it->second);
       registered_classes.erase(it);
     }
-  }
-  for (const auto &weak_cls : classes) {
-    auto cl = weak_cls.lock();
-    if (!cl) {
-      continue;
-    }
-    std::vector<std::shared_ptr<UsagiMethodHandle>> method_handles;
-    std::vector<std::shared_ptr<UsagiFieldHandle>> field_handles;
-    {
-      std::lock_guard<std::mutex> lock(cl->mtx);
-      for (const auto &m : cl->methods) {
-        if (m) {
-          if (auto handle = std::dynamic_pointer_cast<UsagiMethodHandle>(
-                  m->nativehandle)) {
-            method_handles.push_back(std::move(handle));
+    for (const auto &weak_cls : classes) {
+      auto cl = weak_cls.lock();
+      if (!cl) {
+        continue;
+      }
+      std::vector<std::shared_ptr<UsagiMethodHandle>> method_handles;
+      std::vector<std::shared_ptr<UsagiFieldHandle>> field_handles;
+      {
+        std::lock_guard<std::mutex> lock(cl->mtx);
+        for (const auto &m : cl->methods) {
+          if (m) {
+            if (auto handle = std::dynamic_pointer_cast<UsagiMethodHandle>(
+                    m->nativehandle)) {
+              method_handles.push_back(std::move(handle));
+            }
+          }
+        }
+        for (const auto &f : cl->fields) {
+          if (f) {
+            if (auto handle = std::dynamic_pointer_cast<UsagiFieldHandle>(
+                    f->getnativehandle)) {
+              field_handles.push_back(std::move(handle));
+            }
+            if (auto handle = std::dynamic_pointer_cast<UsagiFieldHandle>(
+                    f->setnativehandle)) {
+              field_handles.push_back(std::move(handle));
+            }
           }
         }
       }
-      for (const auto &f : cl->fields) {
-        if (f) {
-          if (auto handle = std::dynamic_pointer_cast<UsagiFieldHandle>(
-                  f->getnativehandle)) {
-            field_handles.push_back(std::move(handle));
-          }
-          if (auto handle = std::dynamic_pointer_cast<UsagiFieldHandle>(
-                  f->setnativehandle)) {
-            field_handles.push_back(std::move(handle));
-          }
-        }
+      for (auto &handle : method_handles) {
+        handle->swap_slot(nullptr);
       }
-    }
-    for (auto &handle : method_handles) {
-      handle->swap_slot(nullptr);
-    }
-    for (auto &handle : field_handles) {
-      handle->swap_slot(nullptr);
+      for (auto &handle : field_handles) {
+        handle->swap_slot(nullptr);
+      }
     }
   }
 }
@@ -551,11 +602,17 @@ jint usagi_class_register_method(UsagiObject *class_object, const char *name,
           return USAGI_ERROR;
         }
 
+        if (vm_is_shut_down(class_object->owner.get())) {
+          usagi::set_error("VM is shutting down");
+          return USAGI_ERROR;
+        }
+
         auto slot = std::make_shared<CallbackSlot>(user_data, callback, drop);
         owner.release();
 
         std::shared_ptr<CallbackSlot> old_slot;
         std::shared_ptr<jnivm::MethodHandle> old_handle;
+        std::shared_ptr<UsagiMethodHandle> active_handle;
         {
           std::lock_guard<std::mutex> lock(cl->mtx);
           auto existing = std::find_if(
@@ -572,11 +629,13 @@ jint usagi_class_register_method(UsagiObject *class_object, const char *name,
             if (auto handle = std::dynamic_pointer_cast<UsagiMethodHandle>(
                     (*existing)->nativehandle)) {
               old_slot = handle->swap_slot(std::move(slot));
+              active_handle = std::move(handle);
               (*existing)->native = nullptr;
             } else {
               old_handle = std::move((*existing)->nativehandle);
-              (*existing)->nativehandle = std::make_shared<UsagiMethodHandle>(
+              active_handle = std::make_shared<UsagiMethodHandle>(
                   is_static != 0, return_kind, std::move(slot));
+              (*existing)->nativehandle = active_handle;
               (*existing)->native = nullptr;
             }
           } else {
@@ -585,12 +644,21 @@ jint usagi_class_register_method(UsagiObject *class_object, const char *name,
             method->signature = signature;
             method->_static = is_static != 0;
             method->native = nullptr;
-            method->nativehandle = std::make_shared<UsagiMethodHandle>(
+            active_handle = std::make_shared<UsagiMethodHandle>(
                 method->_static, return_kind, std::move(slot));
+            method->nativehandle = active_handle;
             cl->methods.push_back(std::move(method));
           }
         }
-        track_registered_class(class_object->owner, cl);
+        if (!track_registered_class(class_object->owner, cl)) {
+          if (active_handle) {
+            active_handle->swap_slot(nullptr);
+          }
+          old_slot.reset();
+          old_handle.reset();
+          usagi::set_error("VM is shutting down");
+          return USAGI_ERROR;
+        }
         old_slot.reset();
         old_handle.reset();
         usagi::clear_error();
@@ -642,11 +710,17 @@ jint usagi_class_register_field(UsagiObject *class_object, const char *name,
           return USAGI_ERROR;
         }
 
+        if (vm_is_shut_down(class_object->owner.get())) {
+          usagi::set_error("VM is shutting down");
+          return USAGI_ERROR;
+        }
+
         auto slot = std::make_shared<CallbackSlot>(user_data, callback, drop);
         owner.release();
 
         std::shared_ptr<CallbackSlot> old_slot;
         std::shared_ptr<jnivm::MethodHandle> old_handle;
+        std::shared_ptr<UsagiFieldHandle> active_handle;
         {
           std::lock_guard<std::mutex> lock(cl->mtx);
           auto existing = std::find_if(
@@ -658,29 +732,45 @@ jint usagi_class_register_field(UsagiObject *class_object, const char *name,
                        candidate->type == signature;
               });
 
-          std::shared_ptr<jnivm::Field> field;
           if (existing != cl->fields.end()) {
-            field = *existing;
+            auto &target = is_setter ? (*existing)->setnativehandle
+                                     : (*existing)->getnativehandle;
+            if (auto handle =
+                    std::dynamic_pointer_cast<UsagiFieldHandle>(target)) {
+              old_slot = handle->swap_slot(std::move(slot));
+              active_handle = std::move(handle);
+            } else {
+              old_handle = std::move(target);
+              active_handle = std::make_shared<UsagiFieldHandle>(
+                  is_static != 0, field_kind, std::move(slot));
+              target = active_handle;
+            }
           } else {
-            field = std::make_shared<jnivm::Field>();
+            auto field = std::make_shared<jnivm::Field>();
             field->name = name;
             field->type = signature;
             field->_static = is_static != 0;
-            cl->fields.push_back(field);
-          }
-
-          auto &target = is_setter ? field->setnativehandle
-                                   : field->getnativehandle;
-          if (auto handle =
-                  std::dynamic_pointer_cast<UsagiFieldHandle>(target)) {
-            old_slot = handle->swap_slot(std::move(slot));
-          } else {
-            old_handle = std::move(target);
-            target = std::make_shared<UsagiFieldHandle>(
-                is_static != 0, field_kind, std::move(slot));
+            auto get_handle = std::make_shared<UsagiFieldHandle>(
+                is_static != 0, field_kind,
+                is_setter ? nullptr : std::move(slot));
+            auto set_handle = std::make_shared<UsagiFieldHandle>(
+                is_static != 0, field_kind,
+                is_setter ? std::move(slot) : nullptr);
+            active_handle = is_setter ? set_handle : get_handle;
+            field->getnativehandle = std::move(get_handle);
+            field->setnativehandle = std::move(set_handle);
+            cl->fields.push_back(std::move(field));
           }
         }
-        track_registered_class(class_object->owner, cl);
+        if (!track_registered_class(class_object->owner, cl)) {
+          if (active_handle) {
+            active_handle->swap_slot(nullptr);
+          }
+          old_slot.reset();
+          old_handle.reset();
+          usagi::set_error("VM is shutting down");
+          return USAGI_ERROR;
+        }
         old_slot.reset();
         old_handle.reset();
         usagi::clear_error();
