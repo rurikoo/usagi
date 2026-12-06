@@ -87,13 +87,17 @@ pub(crate) fn fits(value: &Value<'_>, expected: &Type) -> bool {
         | (Value::Float(_), Type::Float)
         | (Value::Double(_), Type::Double) => true,
         (Value::Null, Type::Object(_) | Type::Array(_)) => true,
-        (Value::String(_), Type::Object(name)) => string_fits_class(name),
-        (Value::Class(_), Type::Object(name)) => class_fits_class(name),
+        (Value::String(s), Type::Object(name)) => {
+            string_fits_class(name) || s.as_object().is_instance_of_name(name)
+        }
+        (Value::Class(c), Type::Object(name)) => {
+            class_fits_class(name) || c.as_object().is_instance_of_name(name)
+        }
         (Value::Array(array), Type::Array(element)) => array.matches_type(element),
         (Value::Array(_), Type::Object(name)) => array_fits_class(name),
         (Value::Object(object), Type::Object(name)) => match object.kind() {
-            ObjectKind::String => string_fits_class(name),
-            ObjectKind::Class => class_fits_class(name),
+            ObjectKind::String => string_fits_class(name) || object.is_instance_of_name(name),
+            ObjectKind::Class => class_fits_class(name) || object.is_instance_of_name(name),
             ObjectKind::Array(_) => array_fits_class(name),
             ObjectKind::Object => name == "java/lang/Object" || object.is_instance_of_name(name),
         },

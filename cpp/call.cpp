@@ -1,9 +1,83 @@
 #include "internal.hpp"
 
+#include <unordered_set>
+
+namespace {
+
+struct FoundMethod {
+  std::shared_ptr<jnivm::Class> declaring_class;
+  jnivm::Method *method = nullptr;
+};
+
+FoundMethod find_method_in_hierarchy(
+    jnivm::ENV *jenv, const std::shared_ptr<jnivm::Class> &cl, const char *name,
+    const char *signature, bool is_static,
+    std::unordered_set<const jnivm::Class *> &visited) {
+  if (!cl || !visited.insert(cl.get()).second) {
+    return {};
+  }
+  std::function<std::vector<std::shared_ptr<jnivm::Class>>(jnivm::ENV *)> bases;
+  {
+    std::lock_guard<std::mutex> lock(cl->mtx);
+    for (const auto &m : cl->methods) {
+      if (m && !m->native && m->_static == is_static && m->name == name &&
+          m->signature == signature) {
+        return {cl, m.get()};
+      }
+    }
+    bases = cl->baseclasses;
+  }
+  if (bases) {
+    for (const auto &base : bases(jenv)) {
+      auto found = find_method_in_hierarchy(jenv, base, name, signature,
+                                            is_static, visited);
+      if (found.method) {
+        return found;
+      }
+    }
+  }
+  return {};
+}
+
+jnivm::Method *resolve_virtual_in_hierarchy(
+    jnivm::ENV *jenv, const std::shared_ptr<jnivm::Class> &cl,
+    const jnivm::Method *target,
+    std::unordered_set<const jnivm::Class *> &visited) {
+  if (!cl || !target || !visited.insert(cl.get()).second) {
+    return nullptr;
+  }
+  std::function<std::vector<std::shared_ptr<jnivm::Class>>(jnivm::ENV *)> bases;
+  {
+    std::lock_guard<std::mutex> lock(cl->mtx);
+    for (const auto &m : cl->methods) {
+      if (m && !m->_static && m->nativehandle && m->name == target->name &&
+          m->signature == target->signature) {
+        return m.get();
+      }
+    }
+    bases = cl->baseclasses;
+  }
+  if (bases) {
+    for (const auto &base : bases(jenv)) {
+      if (auto *found =
+              resolve_virtual_in_hierarchy(jenv, base, target, visited)) {
+        return found;
+      }
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
 extern "C" {
 
 void *usagi_class_get_method(const UsagiObject *class_object, const char *name,
-                             const char *signature, int is_static) {
+                             const char *signature, int is_static,
+                             UsagiObject **out_declaring_class) {
+  if (out_declaring_class) {
+    *out_declaring_class = nullptr;
+  }
   return usagi::catch_to_ptr<void>(
       [&]() -> void * {
         if (!usagi::valid_object(class_object)) {
@@ -25,14 +99,60 @@ void *usagi_class_get_method(const UsagiObject *class_object, const char *name,
           return nullptr;
         }
 
+        auto *jenv = jnivm::ENV::FromJNIEnv(env);
         jclass cls = static_cast<jclass>(class_object->global_ref);
-        jmethodID id = is_static ? env->GetStaticMethodID(cls, name, signature)
-                                 : env->GetMethodID(cls, name, signature);
+        auto cl = jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(jenv,
+                                                                          cls);
+        if (!cl) {
+          usagi::set_error("jnivm could not resolve class");
+          return nullptr;
+        }
+
+        FoundMethod found;
+        {
+          auto *uvm =
+              dynamic_cast<usagi::UsagiJniVm *>(class_object->owner.get());
+          std::unique_lock<std::mutex> mlock;
+          if (uvm) {
+            mlock = std::unique_lock<std::mutex>(uvm->hierarchy_mutation_mtx);
+          }
+          std::unordered_set<const jnivm::Class *> visited;
+          found = find_method_in_hierarchy(jenv, cl, name, signature,
+                                           is_static != 0, visited);
+        }
+
+        jmethodID id = nullptr;
+        std::shared_ptr<jnivm::Class> decl_cl;
+        if (found.method && found.declaring_class) {
+          id = reinterpret_cast<jmethodID>(found.method);
+          decl_cl = std::move(found.declaring_class);
+        } else {
+          id = is_static ? env->GetStaticMethodID(cls, name, signature)
+                         : env->GetMethodID(cls, name, signature);
+          decl_cl = cl;
+        }
 
         if (!id) {
           usagi::take_exception(env);
           usagi::set_error("method lookup returned null");
           return nullptr;
+        }
+
+        if (out_declaring_class) {
+          jclass decl_local =
+              jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::ToJNIType(
+                  jenv, decl_cl);
+          if (!decl_local) {
+            usagi::set_error("failed to wrap declaring class");
+            return nullptr;
+          }
+          usagi::LocalRefGuard decl_guard{env, decl_local};
+          UsagiObject *decl_handle = usagi::make_object_handle(
+              class_object->owner, env, decl_local, USAGI_OBJECT_KIND_CLASS);
+          if (!decl_handle) {
+            return nullptr;
+          }
+          *out_declaring_class = decl_handle;
         }
 
         usagi::clear_error();
@@ -94,13 +214,43 @@ jint usagi_call_method(const UsagiObject *class_object,
             return USAGI_ERROR;
           }
 
-          if (!env->IsInstanceOf(receiver->global_ref, cls)) {
-            usagi::set_error(
-                "receiver is not an instance of the method's class");
+          self = receiver->global_ref;
+          auto *jenv = jnivm::ENV::FromJNIEnv(env);
+          auto recv_obj =
+              jnivm::JNITypes<std::shared_ptr<jnivm::Object>>::JNICast(jenv,
+                                                                       self);
+          auto decl_cls =
+              jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(jenv,
+                                                                      cls);
+          if (!recv_obj || !decl_cls) {
+            usagi::set_error("failed to resolve receiver or declaring class");
+            return USAGI_ERROR;
+          }
+          auto recv_cls = recv_obj->getClassInternal(jenv);
+          if (!recv_cls) {
+            usagi::set_error("receiver has no Java class");
             return USAGI_ERROR;
           }
 
-          self = receiver->global_ref;
+          auto *uvm =
+              dynamic_cast<usagi::UsagiJniVm *>(class_object->owner.get());
+          std::unique_lock<std::mutex> mlock;
+          if (uvm) {
+            mlock = std::unique_lock<std::mutex>(uvm->hierarchy_mutation_mtx);
+          }
+          if (class_object->class_name != "java/lang/Object" &&
+              !usagi::has_base_class_safe(jenv, recv_cls.get(),
+                                          decl_cls.get())) {
+            usagi::set_error(
+                "receiver is not an instance of the method's declaring class");
+            return USAGI_ERROR;
+          }
+          std::unordered_set<const jnivm::Class *> visited;
+          if (auto *resolved = resolve_virtual_in_hierarchy(
+                  jenv, recv_cls, static_cast<const jnivm::Method *>(method_id),
+                  visited)) {
+            mid = reinterpret_cast<jmethodID>(resolved);
+          }
         }
 
         jobject result = nullptr;

@@ -86,8 +86,8 @@ pub trait ArrayElement: sealed::Sealed + Copy + Default {
     fn write_region(array: &JavaArray<'_>, start: usize, buf: &[Self]) -> Result<(), Error>;
 }
 
-/// Primitive types safe to expose as direct pinned slices (i8, u16, i16, i32, i64, f32, f64).
-/// bool is excluded because JNI jboolean bytes from native code may not be 0 or 1.
+/// primitive types safe to expose as direct pinned slices (i8, u16, i16, i32, i64, f32, f64)
+/// excludes bool because raw JNI jboolean bytes from native code can hold values other than 0 or 1
 pub trait PinElement: ArrayElement {}
 
 macro_rules! impl_array_element {
@@ -230,6 +230,11 @@ pub struct JavaArray<'env> {
 impl<'env> JavaArray<'env> {
     pub(crate) fn from_object(object: Object<'env>) -> Self {
         Self { object }
+    }
+
+    /// returns the raw JNI global jarray pointer, valid while this handle is alive
+    pub fn as_raw(&self) -> ffi::jarray {
+        self.object.as_raw()
     }
 
     pub fn as_object(&self) -> &Object<'env> {

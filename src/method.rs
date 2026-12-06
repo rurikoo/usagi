@@ -21,7 +21,7 @@ pub struct Method<'class, 'env> {
     pub(crate) id: NonNull<c_void>,
     pub(crate) signature: Signature,
     pub(crate) is_static: bool,
-    pub(crate) class: NonNull<ffi::UsagiObject>,
+    pub(crate) declaring_class: Object<'env>,
     pub(crate) vm: Arc<VmInner>,
     pub(crate) _class: PhantomData<&'class Class<'env>>,
 }
@@ -106,23 +106,14 @@ impl<'class, 'env> Method<'class, 'env> {
         };
 
         let ret = self.signature.ret();
-        let ffi_kind = match ret {
-            Type::Object(name) if name.as_str() == "java/lang/String" => {
-                ffi::USAGI_OBJECT_KIND_STRING
-            }
-            Type::Object(name) if name.as_str() == "java/lang/Class" => {
-                ffi::USAGI_OBJECT_KIND_CLASS
-            }
-            Type::Array(_) => ffi::USAGI_OBJECT_KIND_ARRAY,
-            _ => ffi::USAGI_OBJECT_KIND_OBJECT,
-        };
+        let ffi_kind = ffi_object_kind(ret);
 
         let mut value = jvalue { j: 0 };
         let mut out_object: *mut ffi::UsagiObject = std::ptr::null_mut();
 
         let status = unsafe {
             ffi::usagi_call_method(
-                self.class.as_ptr().cast_const(),
+                self.declaring_class.raw().as_ptr().cast_const(),
                 receiver_ptr,
                 self.id.as_ptr(),
                 c_int::from(self.is_static),
@@ -143,59 +134,73 @@ impl<'class, 'env> Method<'class, 'env> {
             return Err(Error::from_native(operation, "java method call failed"));
         }
 
-        let object = self.reference(out_object)?;
-
-        Ok(unsafe {
-            match ret {
-                Type::Void => Output::Void,
-                Type::Boolean => Output::Boolean(value.b != 0),
-                Type::Byte => Output::Byte(value.b),
-                Type::Char => Output::Char(value.c),
-                Type::Short => Output::Short(value.s),
-                Type::Int => Output::Int(value.i),
-                Type::Long => Output::Long(value.j),
-                Type::Float => Output::Float(value.f),
-                Type::Double => Output::Double(value.d),
-                Type::Object(name) if name.as_str() == "java/lang/String" => {
-                    Output::String(object.map(JavaString::from_object))
-                }
-                Type::Object(name) if name.as_str() == "java/lang/Class" => {
-                    Output::Class(object.map(Class::from_object))
-                }
-                Type::Array(element) => {
-                    let array = object.map(JavaArray::from_object);
-                    if let Some(ref arr) = array {
-                        if !arr.matches_type(element) {
-                            return Err(Error::new(
-                                "method call",
-                                "returned java array has mismatched element type",
-                            ));
-                        }
-                    }
-                    Output::Array(array)
-                }
-                Type::Object(_) => Output::Object(object),
-            }
-        })
-    }
-
-    /// wraps a handle from the bridge, None when the java result was null
-    fn reference(&self, raw: *mut ffi::UsagiObject) -> Result<Option<Object<'env>>, Error> {
-        if raw.is_null() {
-            return Ok(None);
-        }
-
-        Object::from_raw(
-            Arc::clone(&self.vm),
-            raw,
-            "method call",
-            "java method returned an invalid object",
-        )
-        .map(Some)
+        decode_output(&self.vm, ret, value, out_object, "method call")
     }
 }
 
-fn to_jvalue(value: &Value<'_>) -> jvalue {
+pub(crate) fn ffi_object_kind(ty: &Type) -> c_int {
+    match ty {
+        Type::Object(name) if name.as_str() == "java/lang/String" => ffi::USAGI_OBJECT_KIND_STRING,
+        Type::Object(name) if name.as_str() == "java/lang/Class" => ffi::USAGI_OBJECT_KIND_CLASS,
+        Type::Array(_) => ffi::USAGI_OBJECT_KIND_ARRAY,
+        _ => ffi::USAGI_OBJECT_KIND_OBJECT,
+    }
+}
+
+pub(crate) fn decode_output<'env>(
+    vm: &Arc<VmInner>,
+    ty: &Type,
+    value: jvalue,
+    out_object: *mut ffi::UsagiObject,
+    operation: &'static str,
+) -> Result<Output<'env>, Error> {
+    let object = if out_object.is_null() {
+        None
+    } else {
+        Some(Object::from_raw(
+            Arc::clone(vm),
+            out_object,
+            operation,
+            "java returned an invalid object",
+        )?)
+    };
+
+    Ok(unsafe {
+        match ty {
+            Type::Void => Output::Void,
+            // read .b instead of .z because raw jboolean bytes other than 0 or 1 are undefined behavior as a rust bool
+            Type::Boolean => Output::Boolean(value.b != 0),
+            Type::Byte => Output::Byte(value.b),
+            Type::Char => Output::Char(value.c),
+            Type::Short => Output::Short(value.s),
+            Type::Int => Output::Int(value.i),
+            Type::Long => Output::Long(value.j),
+            Type::Float => Output::Float(value.f),
+            Type::Double => Output::Double(value.d),
+            Type::Object(name) if name.as_str() == "java/lang/String" => {
+                Output::String(object.map(JavaString::from_object))
+            }
+            Type::Object(name) if name.as_str() == "java/lang/Class" => {
+                Output::Class(object.map(Class::from_object))
+            }
+            Type::Array(element) => {
+                let array = object.map(JavaArray::from_object);
+                if let Some(ref arr) = array {
+                    if !arr.matches_type(element) {
+                        return Err(Error::new(
+                            operation,
+                            "returned java array has mismatched element type",
+                        ));
+                    }
+                }
+                Output::Array(array)
+            }
+            Type::Object(_) => Output::Object(object),
+        }
+    })
+}
+
+pub(crate) fn to_jvalue(value: &Value<'_>) -> jvalue {
     if let Some(object) = value.as_object() {
         return jvalue {
             l: unsafe { ffi::usagi_object_jobject(object.raw().as_ptr().cast_const()) },

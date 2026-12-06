@@ -363,12 +363,12 @@ fn direct_byte_buffers_roundtrip_through_rust_and_jni() {
     }
     assert_eq!(backing[0], 99);
 
-    // Non-ByteBuffer objects are rejected cleanly
+    // Reject objects that are not direct ByteBuffers
     let not_bb = env.new_string("not a buffer").unwrap();
     assert!(env.get_direct_buffer_address(not_bb.as_object()).is_err());
     assert!(env.get_direct_buffer_capacity(not_bb.as_object()).is_err());
 
-    // Null address is rejected
+    // Reject a null backing address
     assert!(unsafe { env.new_direct_byte_buffer(std::ptr::null_mut(), 4) }.is_err());
 }
 
@@ -460,7 +460,7 @@ fn reference_array_type_checks_reject_mismatched_elements() {
     assert!(take_strings.call(None, &[Value::Array(bb_arr)]).is_err());
     assert!(take_objects.call(None, &[Value::Array(int_arr)]).is_err());
 
-    // Generic Value::Object wrapping a String is rejected for ByteBuffer parameter
+    // Reject a Value::Object holding a String when ByteBuffer is expected
     let text_obj = env.new_string("not a buffer").unwrap().as_object().clone();
     assert!(take_bb.call(None, &[Value::Object(text_obj)]).is_err());
 }

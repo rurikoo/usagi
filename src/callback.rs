@@ -19,31 +19,92 @@ use crate::{
     vm::{Vm, VmInner},
 };
 
-pub(crate) type Callback = Box<
+pub(crate) type StaticCallback = Box<
     dyn for<'a, 'vm> Fn(&'a mut Env<'vm>, &[Value<'a>]) -> Result<Value<'a>, Error>
         + Send
         + Sync
         + 'static,
 >;
 
-struct Holder {
-    vm: Weak<VmInner>,
-    signature: Signature,
-    callback: Callback,
+pub(crate) type InstanceCallback = Box<
+    dyn for<'a, 'vm> Fn(&'a mut Env<'vm>, &Object<'a>, &[Value<'a>]) -> Result<Value<'a>, Error>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+pub(crate) type ConstructorCallback = Box<
+    dyn for<'a, 'vm> Fn(&'a mut Env<'vm>, &[Value<'a>]) -> Result<Object<'a>, Error>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+pub(crate) type StaticFieldGetter =
+    Box<dyn for<'a, 'vm> Fn(&'a mut Env<'vm>) -> Result<Value<'a>, Error> + Send + Sync + 'static>;
+
+pub(crate) type InstanceFieldGetter = Box<
+    dyn for<'a, 'vm> Fn(&'a mut Env<'vm>, &Object<'a>) -> Result<Value<'a>, Error>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+pub(crate) type StaticFieldSetter = Box<
+    dyn for<'a, 'vm> Fn(&'a mut Env<'vm>, Value<'a>) -> Result<(), Error> + Send + Sync + 'static,
+>;
+
+pub(crate) type InstanceFieldSetter = Box<
+    dyn for<'a, 'vm> Fn(&'a mut Env<'vm>, &Object<'a>, Value<'a>) -> Result<(), Error>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+pub(crate) enum CallbackKind {
+    StaticMethod {
+        signature: Signature,
+        callback: StaticCallback,
+    },
+    InstanceMethod {
+        signature: Signature,
+        callback: InstanceCallback,
+    },
+    Constructor {
+        signature: Signature,
+        callback: ConstructorCallback,
+    },
+    StaticFieldGetter {
+        ty: Type,
+        callback: StaticFieldGetter,
+    },
+    InstanceFieldGetter {
+        ty: Type,
+        callback: InstanceFieldGetter,
+    },
+    StaticFieldSetter {
+        ty: Type,
+        callback: StaticFieldSetter,
+    },
+    InstanceFieldSetter {
+        ty: Type,
+        callback: InstanceFieldSetter,
+    },
 }
 
-pub(crate) fn into_raw(vm: Weak<VmInner>, signature: Signature, callback: Callback) -> *mut c_void {
-    Box::into_raw(Box::new(Holder {
-        vm,
-        signature,
-        callback,
-    }))
-    .cast()
+struct Holder {
+    vm: Weak<VmInner>,
+    kind: CallbackKind,
+}
+
+pub(crate) fn into_raw(vm: Weak<VmInner>, kind: CallbackKind) -> *mut c_void {
+    Box::into_raw(Box::new(Holder { vm, kind })).cast()
 }
 
 pub(crate) unsafe extern "C" fn trampoline(
     user_data: *mut c_void,
     raw_env: *mut ffi::JNIEnv,
+    receiver: ffi::jobject,
     args: *const jvalue,
     out_value: *mut jvalue,
 ) -> ffi::Jint {
@@ -61,23 +122,80 @@ pub(crate) unsafe extern "C" fn trampoline(
             NonNull::new(raw_env).ok_or_else(|| Error::new("callback", "null JNIEnv pointer"))?;
         let mut env = Env::new(&vm, raw_env_nn);
 
-        let expected_args = holder.signature.args();
-
-        if !expected_args.is_empty() && args.is_null() {
-            return Err(Error::new("callback", "null arguments pointer"));
+        match &holder.kind {
+            CallbackKind::StaticMethod {
+                signature,
+                callback,
+            } => {
+                let values = unsafe { read_args(&vm, raw_env, args, signature.args()) }?;
+                if *signature.ret() != Type::Void && out_value.is_null() {
+                    return Err(Error::new("callback", "null return output pointer"));
+                }
+                let value = callback(&mut env, &values)?;
+                unsafe { write_return(&vm, raw_env, signature.ret(), value, out_value) }
+            }
+            CallbackKind::InstanceMethod {
+                signature,
+                callback,
+            } => {
+                let this = unsafe { wrap_receiver(&vm, raw_env, receiver) }?;
+                let values = unsafe { read_args(&vm, raw_env, args, signature.args()) }?;
+                if *signature.ret() != Type::Void && out_value.is_null() {
+                    return Err(Error::new("callback", "null return output pointer"));
+                }
+                let value = callback(&mut env, &this, &values)?;
+                unsafe { write_return(&vm, raw_env, signature.ret(), value, out_value) }
+            }
+            CallbackKind::Constructor {
+                signature,
+                callback,
+            } => {
+                let values = unsafe { read_args(&vm, raw_env, args, signature.args()) }?;
+                if out_value.is_null() {
+                    return Err(Error::new("callback", "null return output pointer"));
+                }
+                let object = callback(&mut env, &values)?;
+                unsafe {
+                    write_return(
+                        &vm,
+                        raw_env,
+                        signature.ret(),
+                        Value::Object(object),
+                        out_value,
+                    )
+                }
+            }
+            CallbackKind::StaticFieldGetter { ty, callback } => {
+                if out_value.is_null() {
+                    return Err(Error::new("field getter", "null return output pointer"));
+                }
+                let value = callback(&mut env)?;
+                unsafe { write_return(&vm, raw_env, ty, value, out_value) }
+            }
+            CallbackKind::InstanceFieldGetter { ty, callback } => {
+                if out_value.is_null() {
+                    return Err(Error::new("field getter", "null return output pointer"));
+                }
+                let this = unsafe { wrap_receiver(&vm, raw_env, receiver) }?;
+                let value = callback(&mut env, &this)?;
+                unsafe { write_return(&vm, raw_env, ty, value, out_value) }
+            }
+            CallbackKind::StaticFieldSetter { ty, callback } => {
+                if args.is_null() {
+                    return Err(Error::new("field setter", "null value pointer"));
+                }
+                let value = unsafe { read_arg(&vm, raw_env, *args, ty) }?;
+                callback(&mut env, value)
+            }
+            CallbackKind::InstanceFieldSetter { ty, callback } => {
+                if args.is_null() {
+                    return Err(Error::new("field setter", "null value pointer"));
+                }
+                let this = unsafe { wrap_receiver(&vm, raw_env, receiver) }?;
+                let value = unsafe { read_arg(&vm, raw_env, *args, ty) }?;
+                callback(&mut env, &this, value)
+            }
         }
-
-        if *holder.signature.ret() != Type::Void && out_value.is_null() {
-            return Err(Error::new("callback", "null return output pointer"));
-        }
-
-        let mut values = Vec::with_capacity(expected_args.len());
-        for (index, ty) in expected_args.iter().enumerate() {
-            values.push(unsafe { read_arg(&vm, raw_env, *args.add(index), ty) }?);
-        }
-
-        let value = (holder.callback)(&mut env, &values)?;
-        unsafe { write_return(&vm, raw_env, holder.signature.ret(), value, out_value) }
     }));
 
     match result {
@@ -101,7 +219,7 @@ pub(crate) unsafe extern "C" fn drop_holder(user_data: *mut c_void) {
     }
 }
 
-fn drop_panic_payload(mut payload: Box<dyn Any + Send>) {
+pub(crate) fn drop_panic_payload(mut payload: Box<dyn Any + Send>) {
     for _ in 0..4 {
         match catch_unwind(AssertUnwindSafe(|| drop(payload))) {
             Ok(()) => return,
@@ -109,6 +227,50 @@ fn drop_panic_payload(mut payload: Box<dyn Any + Send>) {
         }
     }
     std::mem::forget(payload);
+}
+
+unsafe fn wrap_receiver<'vm>(
+    vm: &'vm Vm,
+    raw_env: *mut ffi::JNIEnv,
+    receiver: ffi::jobject,
+) -> Result<Object<'vm>, Error> {
+    if receiver.is_null() {
+        return Err(Error::new(
+            "callback",
+            "null receiver for instance callback",
+        ));
+    }
+    let raw = unsafe {
+        ffi::usagi_wrap_jobject(
+            vm.raw_ptr(),
+            raw_env,
+            receiver,
+            ffi::USAGI_OBJECT_KIND_OBJECT,
+        )
+    };
+    Object::from_raw(
+        Arc::clone(vm.inner()),
+        raw,
+        "callback receiver",
+        "failed to wrap java receiver",
+    )
+}
+
+unsafe fn read_args<'vm>(
+    vm: &'vm Vm,
+    raw_env: *mut ffi::JNIEnv,
+    args: *const jvalue,
+    expected_args: &[Type],
+) -> Result<Vec<Value<'vm>>, Error> {
+    if !expected_args.is_empty() && args.is_null() {
+        return Err(Error::new("callback", "null arguments pointer"));
+    }
+
+    let mut values = Vec::with_capacity(expected_args.len());
+    for (index, ty) in expected_args.iter().enumerate() {
+        values.push(unsafe { read_arg(vm, raw_env, *args.add(index), ty) }?);
+    }
+    Ok(values)
 }
 
 unsafe fn read_arg<'vm>(

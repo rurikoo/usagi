@@ -47,6 +47,7 @@ fn main() {
         manifest_dir.join("cpp/bytebuffer.cpp"),
         manifest_dir.join("cpp/registry.cpp"),
         manifest_dir.join("cpp/call.cpp"),
+        manifest_dir.join("cpp/field.cpp"),
         jnivm_dir.join("CMakeLists.txt"),
     ] {
         if !path.is_file() {
