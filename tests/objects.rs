@@ -1,0 +1,142 @@
+use std::{
+    ffi::CString,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use jni_sys::jvalue;
+use usagi::{Error, GlobalRef, Value, Vm};
+
+#[test]
+fn object_allocation_constructors_and_rust_data_lifecycle() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    struct State {
+        id: i32,
+        held_ref: GlobalRef,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for State {
+        fn drop(&mut self) {
+            let _ = &self.held_ref;
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let vm = Arc::new(Vm::new().unwrap());
+    let env = vm.env().unwrap();
+    let cls = env.define_class("usagi/Widget").unwrap();
+    let cls_global = cls.to_global();
+    let drops_ctor = Arc::clone(&drops);
+
+    cls.register_constructor("(ILjava/lang/String;)V", move |env, args| match args {
+        [Value::Int(id), Value::String(label)] => {
+            let widget_cls = cls_global.as_class(env)?;
+            env.new_object_with_data(
+                &widget_cls,
+                State {
+                    id: *id,
+                    held_ref: label.to_global(),
+                    drops: Arc::clone(&drops_ctor),
+                },
+            )
+        }
+        _ => Err(Error::new("ctor", "unexpected args")),
+    })
+    .unwrap();
+
+    let label = env.new_string("button").unwrap();
+    let widget = env
+        .new_object(
+            &cls,
+            "(ILjava/lang/String;)V",
+            &[Value::Int(42), Value::String(label)],
+        )
+        .unwrap();
+    assert!(widget.is_instance_of(&cls).unwrap());
+    {
+        let st = widget.downcast_ref::<State>().unwrap();
+        assert_eq!(st.id, 42);
+        assert_eq!(
+            st.held_ref
+                .as_string(&env)
+                .unwrap()
+                .to_string_lossy()
+                .unwrap(),
+            "button"
+        );
+    }
+
+    // dropping a DataObject that owns a GlobalRef must not deadlock on VM::mtx
+    let global_widget = widget.into_global();
+    std::thread::spawn(move || drop(global_widget))
+        .join()
+        .unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // test constructor invocation and AllocObject through raw JNI
+    let raw_env = env.raw_jni_env().as_ptr();
+    let cls_c = CString::new("usagi/Widget").unwrap();
+    let init_c = CString::new("<init>").unwrap();
+    let sig_c = CString::new("(ILjava/lang/String;)V").unwrap();
+    let s2 = env.new_string("from_jni").unwrap();
+
+    unsafe {
+        let v1_1 = (**raw_env).v1_1;
+        let jcls = (v1_1.FindClass)(raw_env, cls_c.as_ptr());
+        let ctor_id = (v1_1.GetMethodID)(raw_env, jcls, init_c.as_ptr(), sig_c.as_ptr());
+        assert!(!ctor_id.is_null());
+
+        let args = [jvalue { i: 99 }, jvalue { l: s2.as_raw() }];
+        let raw_obj = (v1_1.NewObjectA)(raw_env, jcls, ctor_id, args.as_ptr());
+        assert!(!raw_obj.is_null());
+
+        let wrapped = env.from_raw_object(raw_obj).unwrap().unwrap();
+        assert_eq!(wrapped.downcast_ref::<State>().unwrap().id, 99);
+        (v1_1.DeleteLocalRef)(raw_env, raw_obj);
+
+        // raw DeleteGlobalRef on a DataObject holding a GlobalRef must not deadlock
+        let gref = (v1_1.NewGlobalRef)(raw_env, wrapped.as_raw());
+        drop(wrapped);
+        (v1_1.DeleteGlobalRef)(raw_env, gref);
+
+        // libjnivm's default AllocObject returns null; usagi hooks it to allocate an instance
+        let raw_alloc = (v1_1.AllocObject)(raw_env, jcls);
+        assert!(!raw_alloc.is_null());
+        let alloc_wrapped = env.from_raw_object(raw_alloc).unwrap().unwrap();
+        assert!(alloc_wrapped.is_instance_of(&cls).unwrap());
+        assert!(alloc_wrapped.downcast_ref::<State>().is_none());
+        (v1_1.DeleteLocalRef)(raw_env, raw_alloc);
+        (v1_1.DeleteLocalRef)(raw_env, jcls);
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+    // failed allocations return an error and drop attached Rust data
+    let int_arr_cls = env.find_class("[I").unwrap();
+    assert!(env.alloc_object(&int_arr_cls).is_err());
+
+    let str_cls = env.find_class("java/lang/String").unwrap();
+    let failed_drops = Arc::new(AtomicUsize::new(0));
+    struct FailedDrop(Arc<AtomicUsize>);
+    impl Drop for FailedDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    assert!(
+        env.new_object_with_data(&str_cls, FailedDrop(Arc::clone(&failed_drops)))
+            .is_err()
+    );
+    assert_eq!(failed_drops.load(Ordering::SeqCst), 1);
+
+    // a panic inside a DataObject's Drop impl does not abort across FFI
+    struct PanicDrop;
+    impl Drop for PanicDrop {
+        fn drop(&mut self) {
+            panic!("data drop panic");
+        }
+    }
+    let doomed = env.new_object_with_data(&cls, PanicDrop).unwrap();
+    drop(doomed);
+}
