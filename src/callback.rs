@@ -101,10 +101,14 @@ pub(crate) unsafe extern "C" fn drop_holder(user_data: *mut c_void) {
     }
 }
 
-fn drop_panic_payload(payload: Box<dyn Any + Send>) {
-    if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-        std::mem::forget(second);
+fn drop_panic_payload(mut payload: Box<dyn Any + Send>) {
+    for _ in 0..4 {
+        match catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            Ok(()) => return,
+            Err(next) => payload = next,
+        }
     }
+    std::mem::forget(payload);
 }
 
 unsafe fn read_arg<'vm>(
