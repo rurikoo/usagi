@@ -19,6 +19,7 @@ add_library(usagi_bridge STATIC
     cpp/bytebuffer.cpp
     cpp/registry.cpp
     cpp/call.cpp
+    cpp/field.cpp
 )
 
 set_target_properties(usagi_bridge PROPERTIES

@@ -35,13 +35,63 @@ JNIEnv *current_env(UsagiVm *vm) {
 
 } // namespace usagi
 
+namespace {
+
+jobject usagi_alloc_object_hook(JNIEnv *env, jclass cl) {
+  if (!env || !cl) {
+    return nullptr;
+  }
+  auto *jenv = jnivm::ENV::FromJNIEnv(env);
+  auto clazz =
+      jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(jenv, cl);
+  if (!clazz || (!clazz->nativeprefix.empty() && clazz->nativeprefix[0] == '[')) {
+    return nullptr;
+  }
+  std::shared_ptr<jnivm::Object> obj;
+  if (clazz->Instantiate) {
+    obj = clazz->Instantiate(jenv);
+  } else {
+    obj = std::make_shared<jnivm::Object>();
+    obj->clazz = clazz;
+  }
+  if (!obj) {
+    return nullptr;
+  }
+  return jnivm::JNITypes<std::shared_ptr<jnivm::Object>>::ToJNIReturnType(
+      jenv, std::move(obj));
+}
+
+void usagi_delete_global_ref_hook(JNIEnv *env, jobject obj) {
+  if (!env || !obj) {
+    return;
+  }
+  std::shared_ptr<jnivm::Object> keep_alive;
+  try {
+    auto *jenv = jnivm::ENV::FromJNIEnv(env);
+    keep_alive =
+        jnivm::JNITypes<std::shared_ptr<jnivm::Object>>::JNICast(jenv, obj);
+  } catch (...) {
+  }
+  static const auto orig =
+      jnivm::VM::GetNativeInterfaceTemplate<false>().DeleteGlobalRef;
+  orig(env, obj);
+}
+
+} // namespace
+
 extern "C" {
 
 UsagiVm *usagi_vm_create(void) {
   return usagi::catch_to_ptr<UsagiVm>(
       []() -> UsagiVm * {
         auto handle = std::make_unique<UsagiVm>();
-        handle->inner = std::make_shared<jnivm::VM>();
+        auto vm = std::make_shared<jnivm::VM>(true);
+        vm->AddHook([](JNINativeInterface &ni) {
+          ni.AllocObject = usagi_alloc_object_hook;
+          ni.DeleteGlobalRef = usagi_delete_global_ref_hook;
+        });
+        vm->initialize();
+        handle->inner = std::move(vm);
         usagi::clear_error();
         return handle.release();
       },
@@ -54,6 +104,7 @@ void usagi_vm_shutdown(UsagiVm *vm) {
     return;
   }
   usagi::clear_registered_methods(vm->inner);
+  usagi::clear_class_hierarchies(vm->inner);
 }
 
 JavaVM *usagi_vm_get_java_vm(UsagiVm *vm) {

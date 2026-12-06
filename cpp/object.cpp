@@ -1,10 +1,101 @@
 #include "internal.hpp"
 
+#include <algorithm>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace usagi {
 
 namespace {
+
+struct ClassHierarchy {
+  std::mutex mtx;
+  std::weak_ptr<jnivm::Class> super;
+  std::vector<std::weak_ptr<jnivm::Class>> interfaces;
+};
+
+std::mutex hierarchies_mtx;
+std::unordered_map<
+    const jnivm::VM *,
+    std::unordered_map<const jnivm::Class *, std::shared_ptr<ClassHierarchy>>>
+    vm_hierarchies;
+
+struct DataOwner {
+  void *data;
+  UsagiDataDrop drop;
+  bool released = false;
+
+  ~DataOwner() {
+    if (!released && drop && data) {
+      drop(data);
+    }
+  }
+
+  void release() noexcept { released = true; }
+};
+
+bool has_base_class_safe(jnivm::ENV *jenv, const jnivm::Class *cur,
+                         const jnivm::Class *target,
+                         std::unordered_set<const jnivm::Class *> &visited) {
+  if (!cur || !target) {
+    return false;
+  }
+  if (cur == target) {
+    return true;
+  }
+  if (!visited.insert(cur).second) {
+    return false;
+  }
+  if (cur->baseclasses) {
+    for (const auto &base : cur->baseclasses(jenv)) {
+      if (base && has_base_class_safe(jenv, base.get(), target, visited)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::shared_ptr<ClassHierarchy>
+get_or_create_hierarchy(const std::shared_ptr<jnivm::VM> &vm,
+                        const std::shared_ptr<jnivm::Class> &cl,
+                        jnivm::ENV *jenv) {
+  auto obj_cls = jenv->GetClass("java/lang/Object");
+  std::shared_ptr<ClassHierarchy> h;
+  bool created = false;
+  {
+    std::lock_guard<std::mutex> lock(hierarchies_mtx);
+    auto &cls_map = vm_hierarchies[vm.get()];
+    auto it = cls_map.find(cl.get());
+    if (it != cls_map.end()) {
+      h = it->second;
+    } else {
+      h = std::make_shared<ClassHierarchy>();
+      h->super = obj_cls;
+      cls_map.emplace(cl.get(), h);
+      created = true;
+    }
+  }
+  if (created) {
+    std::lock_guard<std::mutex> clock(cl->mtx);
+    cl->baseclasses = [h](jnivm::ENV *) {
+      std::lock_guard<std::mutex> hlock(h->mtx);
+      std::vector<std::shared_ptr<jnivm::Class>> out;
+      out.reserve(1 + h->interfaces.size());
+      out.push_back(h->super.lock());
+      for (const auto &w : h->interfaces) {
+        if (auto iface = w.lock()) {
+          out.push_back(std::move(iface));
+        }
+      }
+      return out;
+    };
+  }
+  return h;
+}
 
 UsagiArrayKind detect_array_kind(jnivm::Object *obj) noexcept {
   if (dynamic_cast<jnivm::impl::Array<jboolean> *>(obj)) {
@@ -58,9 +149,12 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
   UsagiObjectKind actual_kind = USAGI_OBJECT_KIND_OBJECT;
   UsagiArrayKind array_kind = USAGI_ARRAY_KIND_NONE;
   std::string array_element_class;
+  std::string class_name;
+  void *rust_data = nullptr;
 
-  if (dynamic_cast<jnivm::Class *>(unpacked.get())) {
+  if (auto *cls = dynamic_cast<jnivm::Class *>(unpacked.get())) {
     actual_kind = USAGI_OBJECT_KIND_CLASS;
+    class_name = cls->nativeprefix;
   } else if (dynamic_cast<jnivm::String *>(unpacked.get())) {
     actual_kind = USAGI_OBJECT_KIND_STRING;
   } else if (dynamic_cast<jnivm::impl::Array<void> *>(unpacked.get())) {
@@ -77,6 +171,8 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
         }
       }
     }
+  } else if (auto *data_obj = dynamic_cast<DataObject *>(unpacked.get())) {
+    rust_data = data_obj->data;
   }
 
   if (expected_kind == USAGI_OBJECT_KIND_CLASS &&
@@ -109,7 +205,17 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
   handle->kind = actual_kind;
   handle->array_kind = array_kind;
   handle->array_element_class = std::move(array_element_class);
+  handle->class_name = std::move(class_name);
+  handle->rust_data = rust_data;
   return handle.release();
+}
+
+void clear_class_hierarchies(const std::shared_ptr<jnivm::VM> &vm) noexcept {
+  if (!vm) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(hierarchies_mtx);
+  vm_hierarchies.erase(vm.get());
 }
 
 } // namespace usagi
@@ -214,6 +320,449 @@ const char *usagi_object_array_element_class(const UsagiObject *object) {
     return nullptr;
   }
   return object->array_element_class.c_str();
+}
+
+const char *usagi_object_class_name(const UsagiObject *object) {
+  if (!object || object->class_name.empty()) {
+    return nullptr;
+  }
+  return object->class_name.c_str();
+}
+
+void *usagi_object_get_data(const UsagiObject *object) {
+  return object ? object->rust_data : nullptr;
+}
+
+jint usagi_object_is_instance_of(const UsagiObject *object,
+                                 const UsagiObject *class_object,
+                                 int *out_is_instance) {
+  if (out_is_instance) {
+    *out_is_instance = 0;
+  }
+  return usagi::catch_to_status(
+      [&]() -> jint {
+        if (!usagi::valid_object(object) ||
+            !usagi::valid_object(class_object) || !out_is_instance) {
+          usagi::set_error("invalid object, class, or output pointer");
+          return USAGI_ERROR;
+        }
+        if (class_object->kind != USAGI_OBJECT_KIND_CLASS) {
+          usagi::set_error("target is not a Java class");
+          return USAGI_ERROR;
+        }
+        if (object->owner != class_object->owner) {
+          usagi::set_error("object and class belong to different VMs");
+          return USAGI_ERROR;
+        }
+        JNIEnv *env = usagi::current_env(object->owner);
+        if (!env) {
+          return USAGI_ERROR;
+        }
+        if (class_object->class_name == "java/lang/Object") {
+          *out_is_instance = 1;
+        } else {
+          *out_is_instance =
+              env->IsInstanceOf(
+                  object->global_ref,
+                  static_cast<jclass>(class_object->global_ref))
+                  ? 1
+                  : 0;
+        }
+        usagi::clear_error();
+        return USAGI_OK;
+      },
+      "unexpected exception checking Java object instance");
+}
+
+jint usagi_object_is_same(const UsagiObject *a, const UsagiObject *b,
+                          int *out_is_same) {
+  if (out_is_same) {
+    *out_is_same = 0;
+  }
+  return usagi::catch_to_status(
+      [&]() -> jint {
+        if (!usagi::valid_object(a) || !usagi::valid_object(b) ||
+            !out_is_same) {
+          usagi::set_error("invalid object or output pointer");
+          return USAGI_ERROR;
+        }
+        if (a->owner != b->owner) {
+          *out_is_same = 0;
+          usagi::clear_error();
+          return USAGI_OK;
+        }
+        JNIEnv *env = usagi::current_env(a->owner);
+        if (!env) {
+          return USAGI_ERROR;
+        }
+        *out_is_same = env->IsSameObject(a->global_ref, b->global_ref) ? 1 : 0;
+        usagi::clear_error();
+        return USAGI_OK;
+      },
+      "unexpected exception comparing Java objects");
+}
+
+jint usagi_class_is_assignable_from(const UsagiObject *sub_class,
+                                    const UsagiObject *super_class,
+                                    int *out_is_assignable) {
+  if (out_is_assignable) {
+    *out_is_assignable = 0;
+  }
+  return usagi::catch_to_status(
+      [&]() -> jint {
+        if (!usagi::valid_object(sub_class) ||
+            !usagi::valid_object(super_class) || !out_is_assignable) {
+          usagi::set_error("invalid class or output pointer");
+          return USAGI_ERROR;
+        }
+        if (sub_class->kind != USAGI_OBJECT_KIND_CLASS ||
+            super_class->kind != USAGI_OBJECT_KIND_CLASS) {
+          usagi::set_error("argument is not a Java class");
+          return USAGI_ERROR;
+        }
+        if (sub_class->owner != super_class->owner) {
+          usagi::set_error("classes belong to different VMs");
+          return USAGI_ERROR;
+        }
+        JNIEnv *env = usagi::current_env(sub_class->owner);
+        if (!env) {
+          return USAGI_ERROR;
+        }
+        if (super_class->class_name == "java/lang/Object") {
+          *out_is_assignable = 1;
+        } else {
+          *out_is_assignable =
+              env->IsAssignableFrom(
+                  static_cast<jclass>(sub_class->global_ref),
+                  static_cast<jclass>(super_class->global_ref))
+                  ? 1
+                  : 0;
+        }
+        usagi::clear_error();
+        return USAGI_OK;
+      },
+      "unexpected exception checking class assignability");
+}
+
+jint usagi_class_set_superclass(UsagiObject *class_object,
+                                const UsagiObject *super_class) {
+  return usagi::catch_to_status(
+      [&]() -> jint {
+        if (!usagi::valid_object(class_object) ||
+            !usagi::valid_object(super_class)) {
+          return USAGI_ERROR;
+        }
+        if (class_object->kind != USAGI_OBJECT_KIND_CLASS ||
+            super_class->kind != USAGI_OBJECT_KIND_CLASS) {
+          usagi::set_error("argument is not a Java class");
+          return USAGI_ERROR;
+        }
+        if (class_object->owner != super_class->owner) {
+          usagi::set_error("superclass belongs to a different vm");
+          return USAGI_ERROR;
+        }
+        if (class_object->class_name == "java/lang/Object") {
+          usagi::set_error("cannot set superclass on java/lang/Object");
+          return USAGI_ERROR;
+        }
+        if ((!class_object->class_name.empty() &&
+             class_object->class_name[0] == '[') ||
+            (!super_class->class_name.empty() &&
+             super_class->class_name[0] == '[')) {
+          usagi::set_error("array classes cannot participate in inheritance");
+          return USAGI_ERROR;
+        }
+
+        JNIEnv *env = usagi::current_env(class_object->owner);
+        if (!env) {
+          return USAGI_ERROR;
+        }
+        auto *jenv = jnivm::ENV::FromJNIEnv(env);
+        auto cl = jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(
+            jenv, static_cast<jclass>(class_object->global_ref));
+        auto sup = jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(
+            jenv, static_cast<jclass>(super_class->global_ref));
+        if (!cl || !sup) {
+          usagi::set_error("jnivm could not resolve class");
+          return USAGI_ERROR;
+        }
+        if (cl == sup) {
+          usagi::set_error("class cannot extend itself");
+          return USAGI_ERROR;
+        }
+        std::unordered_set<const jnivm::Class *> visited;
+        if (usagi::has_base_class_safe(jenv, sup.get(), cl.get(), visited)) {
+          usagi::set_error("inheritance cycle detected");
+          return USAGI_ERROR;
+        }
+
+        auto h = usagi::get_or_create_hierarchy(class_object->owner, cl, jenv);
+        {
+          std::lock_guard<std::mutex> hlock(h->mtx);
+          h->super = sup;
+        }
+        usagi::clear_error();
+        return USAGI_OK;
+      },
+      "unexpected exception setting superclass");
+}
+
+jint usagi_class_add_interface(UsagiObject *class_object,
+                               const UsagiObject *interface_class) {
+  return usagi::catch_to_status(
+      [&]() -> jint {
+        if (!usagi::valid_object(class_object) ||
+            !usagi::valid_object(interface_class)) {
+          return USAGI_ERROR;
+        }
+        if (class_object->kind != USAGI_OBJECT_KIND_CLASS ||
+            interface_class->kind != USAGI_OBJECT_KIND_CLASS) {
+          usagi::set_error("argument is not a Java class");
+          return USAGI_ERROR;
+        }
+        if (class_object->owner != interface_class->owner) {
+          usagi::set_error("interface belongs to a different vm");
+          return USAGI_ERROR;
+        }
+        if (class_object->class_name == "java/lang/Object") {
+          usagi::set_error("cannot add interface to java/lang/Object");
+          return USAGI_ERROR;
+        }
+        if ((!class_object->class_name.empty() &&
+             class_object->class_name[0] == '[') ||
+            (!interface_class->class_name.empty() &&
+             interface_class->class_name[0] == '[')) {
+          usagi::set_error("array classes cannot participate in inheritance");
+          return USAGI_ERROR;
+        }
+
+        JNIEnv *env = usagi::current_env(class_object->owner);
+        if (!env) {
+          return USAGI_ERROR;
+        }
+        auto *jenv = jnivm::ENV::FromJNIEnv(env);
+        auto cl = jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(
+            jenv, static_cast<jclass>(class_object->global_ref));
+        auto iface = jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(
+            jenv, static_cast<jclass>(interface_class->global_ref));
+        if (!cl || !iface) {
+          usagi::set_error("jnivm could not resolve class");
+          return USAGI_ERROR;
+        }
+        if (cl == iface) {
+          usagi::set_error("class cannot implement itself");
+          return USAGI_ERROR;
+        }
+        std::unordered_set<const jnivm::Class *> visited;
+        if (usagi::has_base_class_safe(jenv, iface.get(), cl.get(), visited)) {
+          usagi::set_error("inheritance cycle detected");
+          return USAGI_ERROR;
+        }
+
+        auto h = usagi::get_or_create_hierarchy(class_object->owner, cl, jenv);
+        {
+          std::lock_guard<std::mutex> hlock(h->mtx);
+          h->interfaces.erase(
+              std::remove_if(h->interfaces.begin(), h->interfaces.end(),
+                             [&iface](const std::weak_ptr<jnivm::Class> &w) {
+                               auto locked = w.lock();
+                               return !locked || locked == iface;
+                             }),
+              h->interfaces.end());
+          h->interfaces.push_back(iface);
+        }
+        usagi::clear_error();
+        return USAGI_OK;
+      },
+      "unexpected exception adding interface");
+}
+
+jint usagi_class_get_superclass(const UsagiObject *class_object,
+                                UsagiObject **out_superclass) {
+  if (out_superclass) {
+    *out_superclass = nullptr;
+  }
+  return usagi::catch_to_status(
+      [&]() -> jint {
+        if (!usagi::valid_object(class_object) || !out_superclass) {
+          usagi::set_error("invalid class or output pointer");
+          return USAGI_ERROR;
+        }
+        if (class_object->kind != USAGI_OBJECT_KIND_CLASS) {
+          usagi::set_error("object is not a Java class");
+          return USAGI_ERROR;
+        }
+        JNIEnv *env = usagi::current_env(class_object->owner);
+        if (!env) {
+          return USAGI_ERROR;
+        }
+        jclass sup =
+            env->GetSuperclass(static_cast<jclass>(class_object->global_ref));
+        if (usagi::take_exception(env)) {
+          usagi::set_error("GetSuperclass threw an exception");
+          return USAGI_ERROR;
+        }
+        if (sup) {
+          // jnivm GetSuperclass returns a raw Class* without pushing a local reference.
+          UsagiObject *handle = usagi::make_object_handle(
+              class_object->owner, env, sup, USAGI_OBJECT_KIND_CLASS);
+          if (!handle) {
+            return USAGI_ERROR;
+          }
+          *out_superclass = handle;
+        }
+        usagi::clear_error();
+        return USAGI_OK;
+      },
+      "unexpected exception getting superclass");
+}
+
+UsagiObject *usagi_vm_alloc_object(UsagiVm *vm, const UsagiObject *class_object,
+                                   void *data, UsagiDataDrop drop) {
+  usagi::DataOwner owner{data, drop};
+  return usagi::catch_to_ptr<UsagiObject>(
+      [&]() -> UsagiObject * {
+        if (!usagi::valid_vm(vm) || !usagi::valid_object(class_object)) {
+          return nullptr;
+        }
+        if (class_object->kind != USAGI_OBJECT_KIND_CLASS) {
+          usagi::set_error("object is not a Java class");
+          return nullptr;
+        }
+        if (class_object->owner != vm->inner) {
+          usagi::set_error("class belongs to a different vm");
+          return nullptr;
+        }
+        if (!class_object->class_name.empty() &&
+            class_object->class_name[0] == '[') {
+          usagi::set_error("cannot allocate array class with alloc_object");
+          return nullptr;
+        }
+        if (data && (class_object->class_name == "java/lang/Class" ||
+                     class_object->class_name == "java/lang/String")) {
+          usagi::set_error(
+              "cannot attach custom Rust data to builtin Class or String");
+          return nullptr;
+        }
+
+        JNIEnv *env = usagi::current_env(vm);
+        if (!env) {
+          return nullptr;
+        }
+        auto *jenv = jnivm::ENV::FromJNIEnv(env);
+        auto cl = jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(
+            jenv, static_cast<jclass>(class_object->global_ref));
+        if (!cl) {
+          usagi::set_error("jnivm could not resolve class");
+          return nullptr;
+        }
+
+        std::shared_ptr<jnivm::Object> instance;
+        if (data) {
+          auto data_obj = std::make_shared<usagi::DataObject>(data, drop);
+          owner.release();
+          data_obj->clazz = cl;
+          instance = std::move(data_obj);
+        } else if (cl->Instantiate) {
+          instance = cl->Instantiate(jenv);
+        } else {
+          instance = std::make_shared<jnivm::Object>();
+          instance->clazz = cl;
+        }
+
+        if (!instance) {
+          usagi::set_error("failed to allocate Java object");
+          return nullptr;
+        }
+
+        jobject local =
+            jnivm::JNITypes<std::shared_ptr<jnivm::Object>>::ToJNIType(
+                jenv, instance);
+        if (!local) {
+          usagi::set_error("failed to convert allocated object to JNI ref");
+          return nullptr;
+        }
+
+        usagi::LocalRefGuard guard{env, local};
+        UsagiObject *handle = usagi::make_object_handle(
+            vm->inner, env, local, USAGI_OBJECT_KIND_OBJECT);
+        if (handle) {
+          usagi::clear_error();
+        }
+        return handle;
+      },
+      "unexpected exception allocating Java object");
+}
+
+UsagiObject *usagi_vm_new_object(UsagiVm *vm, const UsagiObject *class_object,
+                                 const char *signature, jvalue *args) {
+  return usagi::catch_to_ptr<UsagiObject>(
+      [&]() -> UsagiObject * {
+        if (!usagi::valid_vm(vm) || !usagi::valid_object(class_object)) {
+          return nullptr;
+        }
+        if (class_object->kind != USAGI_OBJECT_KIND_CLASS) {
+          usagi::set_error("object is not a Java class");
+          return nullptr;
+        }
+        if (class_object->owner != vm->inner) {
+          usagi::set_error("class belongs to a different vm");
+          return nullptr;
+        }
+        if (!signature || signature[0] == '\0') {
+          usagi::set_error("invalid constructor signature");
+          return nullptr;
+        }
+
+        JNIEnv *env = usagi::current_env(vm);
+        if (!env) {
+          return nullptr;
+        }
+
+        jclass cls = static_cast<jclass>(class_object->global_ref);
+        jmethodID ctor = env->GetMethodID(cls, "<init>", signature);
+        if (!ctor) {
+          usagi::take_exception(env);
+          usagi::set_error("constructor lookup returned null");
+          return nullptr;
+        }
+
+        jobject local = nullptr;
+        bool threw = false;
+        std::string what;
+        try {
+          local = env->NewObjectA(cls, ctor, args);
+        } catch (const std::exception &e) {
+          threw = true;
+          what = e.what();
+        } catch (...) {
+          threw = true;
+        }
+
+        usagi::LocalRefGuard guard{env, local};
+        const bool pending = usagi::take_exception(env);
+        if (threw || pending) {
+          if (!what.empty()) {
+            usagi::set_error(what.c_str());
+          } else if (usagi::current_error().empty()) {
+            usagi::set_error("java constructor threw an exception");
+          }
+          return nullptr;
+        }
+
+        if (!local) {
+          usagi::set_error("NewObjectA returned null (constructor may not be registered)");
+          return nullptr;
+        }
+
+        UsagiObject *handle = usagi::make_object_handle(
+            vm->inner, env, local, USAGI_OBJECT_KIND_OBJECT);
+        if (handle) {
+          usagi::clear_error();
+        }
+        return handle;
+      },
+      "unexpected exception constructing Java object");
 }
 
 jint usagi_object_is_instance_of_name(const UsagiObject *object,

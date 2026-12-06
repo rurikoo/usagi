@@ -94,7 +94,8 @@ jint usagi_call_method(const UsagiObject *class_object,
             return USAGI_ERROR;
           }
 
-          if (!env->IsInstanceOf(receiver->global_ref, cls)) {
+          if (class_object->class_name != "java/lang/Object" &&
+              !env->IsInstanceOf(receiver->global_ref, cls)) {
             usagi::set_error(
                 "receiver is not an instance of the method's class");
             return USAGI_ERROR;

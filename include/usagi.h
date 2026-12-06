@@ -68,17 +68,40 @@ void usagi_object_destroy(UsagiObject *object);
 int usagi_object_kind(const UsagiObject *object);
 int usagi_object_array_kind(const UsagiObject *object);
 const char *usagi_object_array_element_class(const UsagiObject *object);
+const char *usagi_object_class_name(const UsagiObject *object);
 jint usagi_object_is_instance_of_name(const UsagiObject *object,
                                       const char *class_name,
                                       int *out_is_instance);
+jint usagi_object_is_instance_of(const UsagiObject *object,
+                                 const UsagiObject *class_object,
+                                 int *out_is_instance);
+jint usagi_object_is_same(const UsagiObject *a, const UsagiObject *b,
+                          int *out_is_same);
 jint usagi_class_is_assignable_from_names(const UsagiObject *object,
                                           const char *sub_class_name,
                                           const char *super_class_name,
                                           int *out_is_assignable);
+jint usagi_class_is_assignable_from(const UsagiObject *sub_class,
+                                    const UsagiObject *super_class,
+                                    int *out_is_assignable);
+jint usagi_class_set_superclass(UsagiObject *class_object,
+                                const UsagiObject *super_class);
+jint usagi_class_add_interface(UsagiObject *class_object,
+                               const UsagiObject *interface_class);
+jint usagi_class_get_superclass(const UsagiObject *class_object,
+                                UsagiObject **out_superclass);
 jobject usagi_object_jobject(const UsagiObject *object);
 jobject usagi_object_to_local_ref(JNIEnv *env, const UsagiObject *object);
 UsagiObject *usagi_wrap_jobject(UsagiVm *vm, JNIEnv *env, jobject ref,
                                 int expected_kind);
+
+/* object allocation, constructors, and attached Rust data */
+typedef void (*UsagiDataDrop)(void *data);
+UsagiObject *usagi_vm_alloc_object(UsagiVm *vm, const UsagiObject *class_object,
+                                   void *data, UsagiDataDrop drop);
+UsagiObject *usagi_vm_new_object(UsagiVm *vm, const UsagiObject *class_object,
+                                 const char *signature, jvalue *args);
+void *usagi_object_get_data(const UsagiObject *object);
 
 jint usagi_string_utf16_length(const UsagiObject *object, size_t *out_length);
 
@@ -116,6 +139,10 @@ jint usagi_direct_buffer_capacity(const UsagiObject *buffer,
 void *usagi_class_get_method(const UsagiObject *class_object, const char *name,
                              const char *signature, int is_static);
 
+/* looks up a RegisterNatives function pointer, or returns NULL if unregistered */
+void *usagi_class_get_native_method(const UsagiObject *class_object,
+                                    const char *name, const char *signature);
+
 /* return_kind: JNI type char of the return type
    out_object_kind: UsagiObjectKind for L / [ results */
 jint usagi_call_method(const UsagiObject *class_object,
@@ -124,9 +151,22 @@ jint usagi_call_method(const UsagiObject *class_object,
                        jvalue *out_value, int out_object_kind,
                        UsagiObject **out_object);
 
-/* Rust callback receiving JNIEnv, arguments, and writing the return value */
+/* fields */
+void *usagi_class_get_field(const UsagiObject *class_object, const char *name,
+                            const char *signature, int is_static);
+jint usagi_field_get(const UsagiObject *class_object,
+                     const UsagiObject *receiver, void *field_id, int is_static,
+                     char field_kind, jvalue *out_value, int out_object_kind,
+                     UsagiObject **out_object);
+jint usagi_field_set(const UsagiObject *class_object,
+                     const UsagiObject *receiver, void *field_id, int is_static,
+                     char field_kind, jvalue value);
+
+/* rust callback that receives JNIEnv, receiver (NULL for static), and
+   arguments, and writes the return value */
 typedef jint (*UsagiMethodCallback)(void *user_data, JNIEnv *env,
-                                    const jvalue *args, jvalue *out_value);
+                                    jobject receiver, const jvalue *args,
+                                    jvalue *out_value);
 
 /* frees user_data; called when the method is replaced or the VM is destroyed */
 typedef void (*UsagiMethodDrop)(void *user_data);
@@ -138,11 +178,16 @@ jint usagi_class_register_method(UsagiObject *class_object, const char *name,
                                  UsagiMethodCallback callback,
                                  UsagiMethodDrop drop);
 
+/* registers or replaces a field getter/setter; takes ownership of user_data on
+   every path */
+jint usagi_class_register_field(UsagiObject *class_object, const char *name,
+                                const char *signature, int is_static,
+                                int is_setter, char field_kind, void *user_data,
+                                UsagiMethodCallback callback,
+                                UsagiMethodDrop drop);
+
 /* sets the thread-local native error message, used by Rust callbacks */
 void usagi_set_error(const char *message);
-
-/* test only: usagi/Test.fail()I, always throws */
-jint usagi_test_register_fail(UsagiVm *vm);
 
 /* error from the last failed call on this thread */
 const char *usagi_last_error(void);

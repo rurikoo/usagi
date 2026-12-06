@@ -10,6 +10,11 @@ pub struct JavaString<'env> {
 }
 
 impl<'env> JavaString<'env> {
+    /// returns the raw JNI global jstring pointer, valid while this handle is alive
+    pub fn as_raw(&self) -> ffi::jstring {
+        self.object.as_raw()
+    }
+
     pub fn as_object(&self) -> &Object<'env> {
         &self.object
     }

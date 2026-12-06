@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell, collections::HashMap, ffi::c_void, marker::PhantomData, ops::Deref,
+    any::Any, cell::RefCell, collections::HashMap, ffi::c_void, marker::PhantomData, ops::Deref,
     ptr::NonNull, rc::Rc, sync::Arc,
 };
 
@@ -8,9 +8,12 @@ use crate::{
     array::{ArrayElement, JavaArray},
     class::Class,
     error::Error,
-    ffi,
-    object::Object,
+    ffi::{self, jvalue},
+    method::to_jvalue,
+    object::{Object, drop_rust_data, pack_rust_data},
+    sig::{Signature, Type},
     string::JavaString,
+    value::{Value, check_args},
     vm::{Vm, encode_modified_utf8},
 };
 
@@ -63,6 +66,159 @@ impl<'vm> Env<'vm> {
         )?;
 
         Ok(Class::from_object(object))
+    }
+
+    /// allocates an instance of class without calling a constructor
+    pub fn alloc_object(&self, class: &Class<'_>) -> Result<Object<'_>, Error> {
+        if !class.as_object().belongs_to_inner(self.vm.inner()) {
+            return Err(Error::new(
+                "object allocation",
+                "class belongs to a different vm",
+            ));
+        }
+        let raw = unsafe {
+            ffi::usagi_vm_alloc_object(
+                self.vm.raw_ptr(),
+                class.as_object().raw().as_ptr().cast_const(),
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        Object::from_raw(
+            Arc::clone(self.vm.inner()),
+            raw,
+            "object allocation",
+            "failed to allocate java object",
+        )
+    }
+
+    /// allocates an instance of class and attaches Rust data that Object::downcast_ref can read
+    pub fn new_object_with_data<T: Any + Send + Sync + 'static>(
+        &self,
+        class: &Class<'_>,
+        data: T,
+    ) -> Result<Object<'_>, Error> {
+        if !class.as_object().belongs_to_inner(self.vm.inner()) {
+            return Err(Error::new(
+                "object allocation",
+                "class belongs to a different vm",
+            ));
+        }
+        let data_ptr = pack_rust_data(data);
+        let raw = unsafe {
+            ffi::usagi_vm_alloc_object(
+                self.vm.raw_ptr(),
+                class.as_object().raw().as_ptr().cast_const(),
+                data_ptr,
+                Some(drop_rust_data),
+            )
+        };
+        Object::from_raw(
+            Arc::clone(self.vm.inner()),
+            raw,
+            "object allocation",
+            "failed to allocate java object with data",
+        )
+    }
+
+    /// calls a registered constructor (<init>) on class and returns the new object
+    pub fn new_object(
+        &self,
+        class: &Class<'_>,
+        signature: &str,
+        args: &[Value<'_>],
+    ) -> Result<Object<'_>, Error> {
+        if !class.as_object().belongs_to_inner(self.vm.inner()) {
+            return Err(Error::new(
+                "object construction",
+                "class belongs to a different vm",
+            ));
+        }
+        let sig = Signature::parse(signature)?;
+        if *sig.ret() != Type::Void {
+            return Err(Error::new(
+                "object construction",
+                "constructor descriptor must return void (V)",
+            ));
+        }
+        check_args(args, sig.args())?;
+        for (index, arg) in args.iter().enumerate() {
+            if let Some(object) = arg.as_object() {
+                if !object.belongs_to_inner(self.vm.inner()) {
+                    return Err(Error::new(
+                        "argument check",
+                        format!("argument {index} belongs to a different vm"),
+                    ));
+                }
+            }
+        }
+
+        let mut jargs: Vec<jvalue> = args.iter().map(to_jvalue).collect();
+        let args_ptr = if jargs.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            jargs.as_mut_ptr()
+        };
+        let sig_text = encode_modified_utf8(sig.as_str());
+        let raw = unsafe {
+            ffi::usagi_vm_new_object(
+                self.vm.raw_ptr(),
+                class.as_object().raw().as_ptr().cast_const(),
+                sig_text.as_ptr().cast(),
+                args_ptr,
+            )
+        };
+        Object::from_raw(
+            Arc::clone(self.vm.inner()),
+            raw,
+            "object construction",
+            "failed to construct java object",
+        )
+    }
+
+    /// wraps a raw JNI jobject in an owned Object without deleting the input reference
+    ///
+    /// # Safety
+    /// raw must be null or a valid live JNI reference belonging to self.vm()
+    pub unsafe fn from_raw_object(&self, raw: ffi::jobject) -> Result<Option<Object<'_>>, Error> {
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let wrapped = unsafe {
+            ffi::usagi_wrap_jobject(
+                self.vm.raw_ptr(),
+                self.raw.as_ptr(),
+                raw,
+                ffi::USAGI_OBJECT_KIND_OBJECT,
+            )
+        };
+        Object::from_raw(
+            Arc::clone(self.vm.inner()),
+            wrapped,
+            "raw object wrap",
+            "failed to wrap raw JNI object",
+        )
+        .map(Some)
+    }
+
+    /// creates a JNI local reference for object in the current frame
+    pub fn to_local_ref(&self, object: &Object<'_>) -> Result<ffi::jobject, Error> {
+        if !object.belongs_to_inner(self.vm.inner()) {
+            return Err(Error::new(
+                "local reference",
+                "object belongs to a different vm",
+            ));
+        }
+        let local = unsafe {
+            ffi::usagi_object_to_local_ref(self.raw.as_ptr(), object.raw().as_ptr().cast_const())
+        };
+        if local.is_null() {
+            return Err(Error::from_native(
+                "local reference",
+                "failed to create JNI local reference",
+            ));
+        }
+        Ok(local)
     }
 
     /// creates a java string from a rust UTF-8 string

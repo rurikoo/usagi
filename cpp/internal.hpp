@@ -19,9 +19,25 @@ struct UsagiObject {
   UsagiObjectKind kind = USAGI_OBJECT_KIND_OBJECT;
   UsagiArrayKind array_kind = USAGI_ARRAY_KIND_NONE;
   std::string array_element_class;
+  std::string class_name;
+  void *rust_data = nullptr;
 };
 
 namespace usagi {
+
+struct DataObject : public jnivm::Object {
+  void *data = nullptr;
+  UsagiDataDrop drop_fn = nullptr;
+
+  DataObject(void *data, UsagiDataDrop drop_fn) noexcept
+      : data(data), drop_fn(drop_fn) {}
+
+  ~DataObject() noexcept {
+    if (drop_fn && data) {
+      drop_fn(data);
+    }
+  }
+};
 
 void clear_error() noexcept;
 void set_error(const char *message) noexcept;
@@ -41,6 +57,7 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
                                 JNIEnv *env, jobject ref,
                                 UsagiObjectKind expected_kind);
 void clear_registered_methods(const std::shared_ptr<jnivm::VM> &vm) noexcept;
+void clear_class_hierarchies(const std::shared_ptr<jnivm::VM> &vm) noexcept;
 
 struct LocalRefGuard {
   JNIEnv *env;

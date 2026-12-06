@@ -1,7 +1,9 @@
 use std::{
-    ffi::{CStr, CString},
+    any::Any,
+    ffi::{CStr, CString, c_void},
     fmt,
     marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
@@ -9,6 +11,7 @@ use std::{
 
 use crate::{
     array::{ArrayKind, JavaArray},
+    callback::drop_panic_payload,
     class::Class,
     env::Env,
     error::Error,
@@ -16,6 +19,22 @@ use crate::{
     string::JavaString,
     vm::{Vm, VmInner, encode_modified_utf8},
 };
+
+struct RustData(Box<dyn Any + Send + Sync>);
+
+pub(crate) fn pack_rust_data<T: Any + Send + Sync + 'static>(data: T) -> *mut c_void {
+    Box::into_raw(Box::new(RustData(Box::new(data)))).cast()
+}
+
+pub(crate) unsafe extern "C" fn drop_rust_data(data: *mut c_void) {
+    if !data.is_null() {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(data.cast::<RustData>()) });
+        })) {
+            drop_panic_payload(payload);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObjectKind {
@@ -30,6 +49,7 @@ pub(crate) struct OwnedObject {
     pub(crate) vm: Arc<VmInner>,
     pub(crate) kind: ObjectKind,
     pub(crate) array_element_class: Option<String>,
+    pub(crate) class_name: Option<String>,
 }
 
 unsafe impl Send for OwnedObject {}
@@ -91,12 +111,28 @@ impl<'env> Object<'env> {
             None
         };
 
+        let class_name = if kind == ObjectKind::Class {
+            let ptr = unsafe { ffi::usagi_object_class_name(raw.as_ptr()) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(
+                    unsafe { CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             inner: Arc::new(OwnedObject {
                 raw,
                 vm,
                 kind,
                 array_element_class,
+                class_name,
             }),
             _marker: PhantomData,
         })
@@ -113,12 +149,74 @@ impl<'env> Object<'env> {
         self.inner.raw
     }
 
+    /// returns the raw JNI global jobject pointer, valid while this handle is alive
+    pub fn as_raw(&self) -> ffi::jobject {
+        unsafe { ffi::usagi_object_jobject(self.inner.raw.as_ptr().cast_const()) }
+    }
+
+    /// returns the Rust data attached with Env::new_object_with_data, or None if absent or a different type
+    pub fn downcast_ref<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
+        let ptr = unsafe { ffi::usagi_object_get_data(self.inner.raw.as_ptr().cast_const()) };
+        if ptr.is_null() {
+            return None;
+        }
+        // this handle's JNI global reference keeps DataObject alive, and DataObject never mutates its data pointer
+        let holder = unsafe { &*ptr.cast::<RustData>() };
+        holder.0.downcast_ref::<T>()
+    }
+
+    pub fn is_instance_of(&self, class: &Class<'_>) -> Result<bool, Error> {
+        if !self.belongs_to_inner(class.as_object().vm_inner()) {
+            return Err(Error::new(
+                "instance check",
+                "object and class belong to different vms",
+            ));
+        }
+        let mut out = 0;
+        let status = unsafe {
+            ffi::usagi_object_is_instance_of(
+                self.raw().as_ptr().cast_const(),
+                class.as_object().raw().as_ptr().cast_const(),
+                &mut out,
+            )
+        };
+        if status != ffi::USAGI_OK {
+            return Err(Error::from_native(
+                "instance check",
+                "failed to check object instance",
+            ));
+        }
+        Ok(out != 0)
+    }
+
+    pub fn is_same_object(&self, other: &Object<'_>) -> Result<bool, Error> {
+        let mut out = 0;
+        let status = unsafe {
+            ffi::usagi_object_is_same(
+                self.raw().as_ptr().cast_const(),
+                other.raw().as_ptr().cast_const(),
+                &mut out,
+            )
+        };
+        if status != ffi::USAGI_OK {
+            return Err(Error::from_native(
+                "object equality",
+                "failed to compare java objects",
+            ));
+        }
+        Ok(out != 0)
+    }
+
     pub(crate) fn kind(&self) -> ObjectKind {
         self.inner.kind
     }
 
     pub(crate) fn array_element_class(&self) -> Option<&str> {
         self.inner.array_element_class.as_deref()
+    }
+
+    pub(crate) fn class_name(&self) -> Option<&str> {
+        self.inner.class_name.as_deref()
     }
 
     pub(crate) fn is_instance_of_name(&self, class_name: &str) -> bool {
