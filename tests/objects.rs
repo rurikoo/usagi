@@ -181,27 +181,33 @@ fn detaching_worker_with_local_only_data_object_does_not_deadlock() {
     let env = vm.env().unwrap();
     let cls = env.define_class("usagi/LocalOnly").unwrap();
     let cls_global = cls.to_global();
-    let held_str = env.new_string("held").unwrap().into_global();
+    let held_str1 = env.new_string("held1").unwrap().into_global();
+    let held_str2 = env.new_string("held2").unwrap().into_global();
 
     let vm_worker = Arc::clone(&vm);
     let drops_worker = Arc::clone(&drops);
     std::thread::spawn(move || {
-        let guard = vm_worker.attach_current_thread().unwrap();
-        let worker_cls = cls_global.as_class(&guard).unwrap();
-        let obj = guard
-            .new_object_with_data(
-                &worker_cls,
-                LocalHolder {
-                    held: held_str,
-                    drops: drops_worker,
-                },
-            )
-            .unwrap();
-        let _local = guard.to_local_ref(&obj).unwrap();
-        drop(obj);
+        for (expected_after, held_str) in [(1, held_str1), (2, held_str2)] {
+            let guard = vm_worker.attach_current_thread().unwrap();
+            let worker_cls = cls_global.as_class(&guard).unwrap();
+            let obj = guard
+                .new_object_with_data(
+                    &worker_cls,
+                    LocalHolder {
+                        held: held_str,
+                        drops: Arc::clone(&drops_worker),
+                    },
+                )
+                .unwrap();
+            let _local = guard.to_local_ref(&obj).unwrap();
+            drop(obj);
+            assert_eq!(drops_worker.load(Ordering::SeqCst), expected_after - 1);
+            drop(guard);
+            assert_eq!(drops_worker.load(Ordering::SeqCst), expected_after);
+        }
     })
     .join()
     .unwrap();
 
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
 }

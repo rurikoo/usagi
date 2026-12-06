@@ -92,9 +92,9 @@ unsafe extern "C" {
     pub fn usagi_object_array_element_class(object: *const UsagiObject) -> *const c_char;
     pub fn usagi_object_class_name(object: *const UsagiObject) -> *const c_char;
     pub fn usagi_object_get_data(object: *const UsagiObject) -> *mut c_void;
-    pub fn usagi_object_get_data_for_drop(
+    pub fn usagi_object_get_data_with_tag(
         object: *const UsagiObject,
-        expected_drop: Option<DataDrop>,
+        expected_tag: *const c_void,
     ) -> *mut c_void;
     pub fn usagi_object_is_instance_of_name(
         object: *const UsagiObject,
@@ -147,6 +147,13 @@ unsafe extern "C" {
         vm: *mut UsagiVm,
         class_object: *const UsagiObject,
         data: *mut c_void,
+        drop: Option<DataDrop>,
+    ) -> *mut UsagiObject;
+    pub fn usagi_vm_alloc_object_tagged(
+        vm: *mut UsagiVm,
+        class_object: *const UsagiObject,
+        data: *mut c_void,
+        tag: *const c_void,
         drop: Option<DataDrop>,
     ) -> *mut UsagiObject;
     pub fn usagi_vm_new_object(
@@ -233,6 +240,7 @@ unsafe extern "C" {
         name: *const c_char,
         signature: *const c_char,
         is_static: c_int,
+        out_declaring_class: *mut *mut UsagiObject,
     ) -> *mut c_void;
 
     pub fn usagi_class_get_native_method(

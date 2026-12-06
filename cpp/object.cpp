@@ -37,9 +37,9 @@ struct DataOwner {
   void release() noexcept { released = true; }
 };
 
-bool has_base_class_safe(jnivm::ENV *jenv, const jnivm::Class *cur,
-                         const jnivm::Class *target,
-                         std::unordered_set<const jnivm::Class *> &visited) {
+bool has_base_class_recursive(
+    jnivm::ENV *jenv, const jnivm::Class *cur, const jnivm::Class *target,
+    std::unordered_set<const jnivm::Class *> &visited) {
   if (!cur || !target) {
     return false;
   }
@@ -51,7 +51,8 @@ bool has_base_class_safe(jnivm::ENV *jenv, const jnivm::Class *cur,
   }
   if (cur->baseclasses) {
     for (const auto &base : cur->baseclasses(jenv)) {
-      if (base && has_base_class_safe(jenv, base.get(), target, visited)) {
+      if (base &&
+          has_base_class_recursive(jenv, base.get(), target, visited)) {
         return true;
       }
     }
@@ -135,7 +136,7 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
   std::string array_element_class;
   std::string class_name;
   void *rust_data = nullptr;
-  UsagiDataDrop rust_data_drop = nullptr;
+  const void *rust_data_tag = nullptr;
 
   if (auto *cls = dynamic_cast<jnivm::Class *>(unpacked.get())) {
     actual_kind = USAGI_OBJECT_KIND_CLASS;
@@ -158,7 +159,7 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
     }
   } else if (auto *data_obj = dynamic_cast<DataObject *>(unpacked.get())) {
     rust_data = data_obj->data;
-    rust_data_drop = data_obj->drop_fn;
+    rust_data_tag = data_obj->tag;
   }
 
   if (expected_kind == USAGI_OBJECT_KIND_CLASS &&
@@ -193,8 +194,14 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
   handle->array_element_class = std::move(array_element_class);
   handle->class_name = std::move(class_name);
   handle->rust_data = rust_data;
-  handle->rust_data_drop = rust_data_drop;
+  handle->rust_data_tag = rust_data_tag;
   return handle.release();
+}
+
+bool has_base_class_safe(jnivm::ENV *jenv, const jnivm::Class *cur,
+                         const jnivm::Class *target) {
+  std::unordered_set<const jnivm::Class *> visited;
+  return has_base_class_recursive(jenv, cur, target, visited);
 }
 
 bool is_instance_of_safe(JNIEnv *env, jobject obj, jclass cls) {
@@ -382,10 +389,10 @@ void *usagi_object_get_data(const UsagiObject *object) {
   return object ? object->rust_data : nullptr;
 }
 
-void *usagi_object_get_data_for_drop(const UsagiObject *object,
-                                     UsagiDataDrop expected_drop) {
+void *usagi_object_get_data_with_tag(const UsagiObject *object,
+                                     const void *expected_tag) {
   if (!object || !object->rust_data ||
-      object->rust_data_drop != expected_drop) {
+      object->rust_data_tag != expected_tag) {
     return nullptr;
   }
   return object->rust_data;
@@ -554,8 +561,7 @@ jint usagi_class_set_superclass(UsagiObject *class_object,
           return USAGI_ERROR;
         }
         std::lock_guard<std::mutex> mlock(uvm->hierarchy_mutation_mtx);
-        std::unordered_set<const jnivm::Class *> visited;
-        if (usagi::has_base_class_safe(jenv, sup.get(), cl.get(), visited)) {
+        if (usagi::has_base_class_safe(jenv, sup.get(), cl.get())) {
           usagi::set_error("inheritance cycle detected");
           return USAGI_ERROR;
         }
@@ -627,8 +633,7 @@ jint usagi_class_add_interface(UsagiObject *class_object,
           return USAGI_ERROR;
         }
         std::lock_guard<std::mutex> mlock(uvm->hierarchy_mutation_mtx);
-        std::unordered_set<const jnivm::Class *> visited;
-        if (usagi::has_base_class_safe(jenv, iface.get(), cl.get(), visited)) {
+        if (usagi::has_base_class_safe(jenv, iface.get(), cl.get())) {
           usagi::set_error("inheritance cycle detected");
           return USAGI_ERROR;
         }
@@ -704,8 +709,10 @@ jint usagi_class_get_superclass(const UsagiObject *class_object,
       "unexpected exception getting superclass");
 }
 
-UsagiObject *usagi_vm_alloc_object(UsagiVm *vm, const UsagiObject *class_object,
-                                   void *data, UsagiDataDrop drop) {
+UsagiObject *usagi_vm_alloc_object_tagged(UsagiVm *vm,
+                                          const UsagiObject *class_object,
+                                          void *data, const void *tag,
+                                          UsagiDataDrop drop) {
   usagi::DataOwner owner{data, drop};
   return usagi::catch_to_ptr<UsagiObject>(
       [&]() -> UsagiObject * {
@@ -746,7 +753,7 @@ UsagiObject *usagi_vm_alloc_object(UsagiVm *vm, const UsagiObject *class_object,
 
         std::shared_ptr<jnivm::Object> instance;
         if (data) {
-          auto data_obj = std::make_shared<usagi::DataObject>(data, drop);
+          auto data_obj = std::make_shared<usagi::DataObject>(data, tag, drop);
           owner.release();
           data_obj->clazz = cl;
           instance = std::move(data_obj);
@@ -779,6 +786,11 @@ UsagiObject *usagi_vm_alloc_object(UsagiVm *vm, const UsagiObject *class_object,
         return handle;
       },
       "unexpected exception allocating Java object");
+}
+
+UsagiObject *usagi_vm_alloc_object(UsagiVm *vm, const UsagiObject *class_object,
+                                   void *data, UsagiDataDrop drop) {
+  return usagi_vm_alloc_object_tagged(vm, class_object, data, nullptr, drop);
 }
 
 UsagiObject *usagi_vm_new_object(UsagiVm *vm, const UsagiObject *class_object,

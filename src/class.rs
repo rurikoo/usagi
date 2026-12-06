@@ -567,6 +567,7 @@ impl<'env> Class<'env> {
 
         let name = encode_modified_utf8(name);
         let signature_text = encode_modified_utf8(signature.as_str());
+        let mut raw_declaring: *mut ffi::UsagiObject = std::ptr::null_mut();
 
         let raw = unsafe {
             ffi::usagi_class_get_method(
@@ -574,17 +575,25 @@ impl<'env> Class<'env> {
                 name.as_ptr().cast(),
                 signature_text.as_ptr().cast(),
                 c_int::from(is_static),
+                &mut raw_declaring,
             )
         };
 
         let id = NonNull::new(raw)
             .ok_or_else(|| Error::from_native("method lookup", "failed to find method"))?;
 
+        let declaring_class = Object::from_raw(
+            Arc::clone(self.object.vm_inner()),
+            raw_declaring,
+            "method lookup",
+            "failed to resolve method declaring class",
+        )?;
+
         Ok(Method {
             id,
             signature,
             is_static,
-            class: self.object.raw(),
+            declaring_class,
             vm: Arc::clone(self.object.vm_inner()),
             _class: PhantomData,
         })

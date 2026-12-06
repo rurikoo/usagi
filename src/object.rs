@@ -22,6 +22,12 @@ use crate::{
 
 struct RustData(Box<dyn Any + Send + Sync>);
 
+static RUST_DATA_TAG: u8 = 0;
+
+pub(crate) fn rust_data_tag() -> *const c_void {
+    (&raw const RUST_DATA_TAG).cast()
+}
+
 pub(crate) fn pack_rust_data<T: Any + Send + Sync + 'static>(data: T) -> *mut c_void {
     Box::into_raw(Box::new(RustData(Box::new(data)))).cast()
 }
@@ -153,15 +159,15 @@ impl<'env> Object<'env> {
     /// returns the Rust data attached with Env::new_object_with_data, or None if absent or a different type
     pub fn downcast_ref<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
         let ptr = unsafe {
-            ffi::usagi_object_get_data_for_drop(
+            ffi::usagi_object_get_data_with_tag(
                 self.inner.raw.as_ptr().cast_const(),
-                Some(drop_rust_data),
+                rust_data_tag(),
             )
         };
         if ptr.is_null() {
             return None;
         }
-        // only payloads registered with drop_rust_data hold RustData; this handle's JNI global reference keeps it alive
+        // only payloads tagged with RUST_DATA_TAG hold RustData; this handle's JNI global reference keeps it alive
         let holder = unsafe { &*ptr.cast::<RustData>() };
         holder.0.downcast_ref::<T>()
     }

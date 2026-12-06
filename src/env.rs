@@ -10,7 +10,7 @@ use crate::{
     error::Error,
     ffi::{self, jvalue},
     method::to_jvalue,
-    object::{Object, drop_rust_data, pack_rust_data},
+    object::{Object, drop_rust_data, pack_rust_data, rust_data_tag},
     sig::{Signature, Type},
     string::JavaString,
     value::{Value, check_args},
@@ -106,10 +106,11 @@ impl<'vm> Env<'vm> {
         }
         let data_ptr = pack_rust_data(data);
         let raw = unsafe {
-            ffi::usagi_vm_alloc_object(
+            ffi::usagi_vm_alloc_object_tagged(
                 self.vm.raw_ptr(),
                 class.as_object().raw().as_ptr().cast_const(),
                 data_ptr,
+                rust_data_tag(),
                 Some(drop_rust_data),
             )
         };

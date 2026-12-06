@@ -115,7 +115,8 @@ jint usagi_detach_current_thread_hook(JavaVM *java_vm) {
   bool was_attached = false;
   {
     std::lock_guard<std::mutex> lock(vm->threads_mtx);
-    was_attached = vm->attached_threads.erase(std::this_thread::get_id()) > 0;
+    was_attached = vm->attached_threads.find(std::this_thread::get_id()) !=
+                   vm->attached_threads.end();
   }
   if (!was_attached) {
     return JNI_OK;
@@ -135,6 +136,10 @@ jint usagi_detach_current_thread_hook(JavaVM *java_vm) {
     jenv->localframe.emplace_front();
   }
 #endif
+  {
+    std::lock_guard<std::mutex> lock(vm->threads_mtx);
+    vm->attached_threads.erase(std::this_thread::get_id());
+  }
   return vm->orig_detach(java_vm);
 }
 

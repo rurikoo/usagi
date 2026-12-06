@@ -220,7 +220,7 @@ fn concurrent_hierarchy_updates_never_form_a_cycle() {
             let a = guard.find_class(&a1).unwrap();
             let b = guard.find_class(&bn1).unwrap();
             b1.wait();
-            a.set_superclass(&b).is_ok()
+            a.set_superclass(&b)
         });
 
         let vm2 = Arc::clone(&vm);
@@ -232,11 +232,47 @@ fn concurrent_hierarchy_updates_never_form_a_cycle() {
             let a = guard.find_class(&a2).unwrap();
             let b = guard.find_class(&bn2).unwrap();
             b2.wait();
-            b.add_interface(&a).is_ok()
+            b.add_interface(&a)
         });
 
         let r1 = t1.join().unwrap();
         let r2 = t2.join().unwrap();
-        assert!(!(r1 && r2), "concurrent edits created a hierarchy cycle");
+        match (r1, r2) {
+            (Ok(()), Err(err)) | (Err(err), Ok(())) => {
+                assert!(
+                    err.message().contains("inheritance cycle detected"),
+                    "unexpected error: {err}"
+                );
+            }
+            (Ok(()), Ok(())) => panic!("concurrent edits created a hierarchy cycle"),
+            (Err(e1), Err(e2)) => panic!("both edits failed: {e1}; {e2}"),
+        }
     }
+}
+
+#[test]
+fn inherited_method_handle_rejects_receiver_after_reparenting() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+
+    let a = env.define_class("pkg/MethodA").unwrap();
+    let b = env.define_class("pkg/MethodB").unwrap();
+    let c = env.define_class("pkg/MethodC").unwrap();
+    b.set_superclass(&a).unwrap();
+
+    a.register_method("m", "()I", |_, _, _| Ok(Value::Int(1)))
+        .unwrap();
+    c.register_method("m", "()I", |_, _, _| Ok(Value::Int(2)))
+        .unwrap();
+
+    let inherited = b.method("m", "()I").unwrap();
+    let b_obj = env.alloc_object(&b).unwrap();
+    assert!(matches!(
+        inherited.call(Some(&b_obj), &[]).unwrap(),
+        Output::Int(1)
+    ));
+
+    b.set_superclass(&c).unwrap();
+    let err = inherited.call(Some(&b_obj), &[]).map(|_| ()).unwrap_err();
+    assert_eq!(err.operation(), "method call");
 }

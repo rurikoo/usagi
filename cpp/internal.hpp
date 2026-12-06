@@ -24,7 +24,7 @@ struct UsagiObject {
   std::string array_element_class;
   std::string class_name;
   void *rust_data = nullptr;
-  UsagiDataDrop rust_data_drop = nullptr;
+  const void *rust_data_tag = nullptr;
 };
 
 namespace usagi {
@@ -44,10 +44,11 @@ struct UsagiJniVm : public jnivm::VM {
 
 struct DataObject : public jnivm::Object {
   void *data = nullptr;
+  const void *tag = nullptr;
   UsagiDataDrop drop_fn = nullptr;
 
-  DataObject(void *data, UsagiDataDrop drop_fn) noexcept
-      : data(data), drop_fn(drop_fn) {}
+  DataObject(void *data, const void *tag, UsagiDataDrop drop_fn) noexcept
+      : data(data), tag(tag), drop_fn(drop_fn) {}
 
   ~DataObject() noexcept {
     if (drop_fn && data) {
@@ -70,6 +71,8 @@ JNIEnv *current_env(UsagiVm *vm);
 
 bool take_exception(JNIEnv *env) noexcept;
 bool is_instance_of_safe(JNIEnv *env, jobject obj, jclass cls);
+bool has_base_class_safe(jnivm::ENV *jenv, const jnivm::Class *cur,
+                         const jnivm::Class *target);
 std::shared_ptr<jnivm::Class>
 find_class_no_create(const std::shared_ptr<jnivm::VM> &vm,
                      const char *class_name);

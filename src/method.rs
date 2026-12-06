@@ -21,7 +21,7 @@ pub struct Method<'class, 'env> {
     pub(crate) id: NonNull<c_void>,
     pub(crate) signature: Signature,
     pub(crate) is_static: bool,
-    pub(crate) class: NonNull<ffi::UsagiObject>,
+    pub(crate) declaring_class: Object<'env>,
     pub(crate) vm: Arc<VmInner>,
     pub(crate) _class: PhantomData<&'class Class<'env>>,
 }
@@ -113,7 +113,7 @@ impl<'class, 'env> Method<'class, 'env> {
 
         let status = unsafe {
             ffi::usagi_call_method(
-                self.class.as_ptr().cast_const(),
+                self.declaring_class.raw().as_ptr().cast_const(),
                 receiver_ptr,
                 self.id.as_ptr(),
                 c_int::from(self.is_static),

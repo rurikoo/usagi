@@ -105,13 +105,19 @@ typedef void (*UsagiDataDrop)(void *data);
    the caller retains ownership of data */
 UsagiObject *usagi_vm_alloc_object(UsagiVm *vm, const UsagiObject *class_object,
                                    void *data, UsagiDataDrop drop);
+/* allocates an instance of class_object with opaque data tagged by a caller-chosen
+   pointer identity (such as the address of a static) */
+UsagiObject *usagi_vm_alloc_object_tagged(UsagiVm *vm,
+                                          const UsagiObject *class_object,
+                                          void *data, const void *tag,
+                                          UsagiDataDrop drop);
 UsagiObject *usagi_vm_new_object(UsagiVm *vm, const UsagiObject *class_object,
                                  const char *signature, jvalue *args);
 void *usagi_object_get_data(const UsagiObject *object);
-/* returns the attached data pointer only if its drop function equals
-   expected_drop; otherwise returns NULL */
-void *usagi_object_get_data_for_drop(const UsagiObject *object,
-                                     UsagiDataDrop expected_drop);
+/* returns the attached data pointer only if its tag equals expected_tag;
+   otherwise returns NULL */
+void *usagi_object_get_data_with_tag(const UsagiObject *object,
+                                     const void *expected_tag);
 
 jint usagi_string_utf16_length(const UsagiObject *object, size_t *out_length);
 
@@ -145,9 +151,10 @@ jint usagi_direct_buffer_address(const UsagiObject *buffer, void **out_address);
 jint usagi_direct_buffer_capacity(const UsagiObject *buffer,
                                   jlong *out_capacity);
 
-/* jmethodID, or NULL on failure */
+/* jmethodID, or NULL on failure; outputs declaring class when non-NULL */
 void *usagi_class_get_method(const UsagiObject *class_object, const char *name,
-                             const char *signature, int is_static);
+                             const char *signature, int is_static,
+                             UsagiObject **out_declaring_class);
 
 /* looks up a RegisterNatives function pointer, or returns NULL if unregistered */
 void *usagi_class_get_native_method(const UsagiObject *class_object,
