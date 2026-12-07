@@ -8,15 +8,43 @@ Rust bindings for the C++ library `libjnivm`, for using pseudo **JNI** (Java Nat
 > This library is experimental and a work in progress. API and behavior may change, and bugs are possible! `.w.`
 
 ## Status
+
 Currently, Linux (**x86_64** / **aarch64**) is officially supported. Any other platforms is not supported.
 
-## Build Flags
-You can configure the bundled `libjnivm` build through Cargo features:
+## Usage
 
-- `jnivm-debug` (enabled by default): enables stub generation for `Vm::generate_class_dump`.
-- `jnivm-trace` (disabled by default): enables `libjnivm` call logging.
+```rust
+use usagi::{Error, Output, Value, Vm};
 
-Three build-time environment variables can override defaults (`1`, `true`, `yes`, or `on` enables a flag, and any other value disables it):
+fn main() -> Result<(), Error> {
+    let vm = Vm::new()?;
+    let env = vm.env()?;
 
-- `USAGI_JNIVM_DEBUG` and `USAGI_JNIVM_TRACE`: override the corresponding Cargo feature.
-- `USAGI_JNIVM_GC`: defaults to `true`, because the pinned `libjnivm` submodule requires `JNIVM_ENABLE_GC=ON` to compile.
+    let math = env.define_class("com/example/Math")?;
+    math.register_static_method("add", "(II)I", |_env, args| match args {
+        [Value::Int(a), Value::Int(b)] => Ok(Value::Int(a + b)),
+        _ => Err(Error::new("callback", "expected two ints")),
+    })?;
+
+    let add = math.static_method("add", "(II)I")?;
+    if let Output::Int(sum) = add.call(None, &[Value::Int(2), Value::Int(3)])? {
+        assert_eq!(sum, 5);
+    }
+
+    Ok(())
+}
+```
+
+## Debugging JNI calls
+
+Run with `USAGI_JNIVM_TRACE=1` or the `jnivm-trace` feature to log JNI lookups and calls from `libjnivm`.
+
+Call `vm.generate_class_dump("stubs.cpp")?` after running your native library to dump stubs for everything it looked up. Needs `jnivm-debug`, on by default.
+
+## Build flags
+
+| Feature       | Env override        | Default | What it does                                  |
+| ------------- | ------------------- | ------- | --------------------------------------------- |
+| `jnivm-debug` | `USAGI_JNIVM_DEBUG` |   on    | Enables `Vm::generate_class_dump`             |
+| `jnivm-trace` | `USAGI_JNIVM_TRACE` |   off   | Logs `libjnivm` JNI calls                     |
+|     none      | `USAGI_JNIVM_GC`    |   on    | Keep on, pinned `libjnivm` breaks without it  |
