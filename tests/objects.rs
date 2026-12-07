@@ -7,7 +7,7 @@ use std::{
 };
 
 use jni_sys::jvalue;
-use usagi::{Error, GlobalRef, Value, Vm};
+use usagi::{Error, GlobalRef, Type, Value, Vm, check_args};
 
 #[test]
 fn object_allocation_constructors_and_rust_data_lifecycle() {
@@ -210,4 +210,82 @@ fn detaching_worker_with_local_only_data_object_does_not_deadlock() {
     .unwrap();
 
     assert_eq!(drops.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn type_checks_do_not_pollute_class_dump() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+
+    let cls = env.define_class("usagi/DumpCheck").unwrap();
+    let instance = env.alloc_object(&cls).unwrap();
+    let s = env.new_string("hello").unwrap();
+    let str_cls = env.find_class("java/lang/String").unwrap();
+    let arr = env.new_object_array(1, &str_cls, None).unwrap();
+
+    assert!(
+        check_args(
+            &[Value::Object(instance)],
+            &[Type::Object("usagi/NeverCreatedObj".to_owned())],
+        )
+        .is_err()
+    );
+    assert!(
+        check_args(
+            &[Value::String(s.clone())],
+            &[Type::Object("usagi/NeverCreatedStr".to_owned())],
+        )
+        .is_err()
+    );
+    assert!(
+        check_args(
+            &[Value::Array(arr.clone())],
+            &[Type::Array(Box::new(Type::Object(
+                "usagi/NeverCreatedElem".to_owned(),
+            )))],
+        )
+        .is_err()
+    );
+    arr.set_object_element(0, Some(s.as_object())).unwrap();
+
+    let dump_path =
+        std::env::temp_dir().join(format!("usagi_dump_check_{}.cpp", std::process::id()));
+    let dump_str = dump_path.to_str().unwrap();
+    vm.generate_class_dump(dump_str).unwrap();
+    let dump = std::fs::read_to_string(&dump_path).unwrap();
+    let _ = std::fs::remove_file(&dump_path);
+
+    assert!(dump.contains("DumpCheck"));
+    assert!(!dump.contains("NeverCreatedObj"));
+    assert!(!dump.contains("NeverCreatedStr"));
+    assert!(!dump.contains("NeverCreatedElem"));
+}
+
+#[test]
+fn object_instance_and_identity_helpers_cover_edges() {
+    let vm1 = Vm::new().unwrap();
+    let env1 = vm1.env().unwrap();
+    let cls_a = env1.define_class("usagi/HelperA").unwrap();
+    let cls_b = env1.define_class("usagi/HelperB").unwrap();
+    let a1 = env1.alloc_object(&cls_a).unwrap();
+    let a2 = env1.alloc_object(&cls_a).unwrap();
+
+    assert!(a1.is_instance_of(&cls_a).unwrap());
+    assert!(!a1.is_instance_of(&cls_b).unwrap());
+
+    let local = env1.to_local_ref(&a1).unwrap();
+    let wrapped = unsafe { env1.from_raw_object(local) }.unwrap().unwrap();
+    unsafe {
+        let raw_env = env1.raw_jni_env().as_ptr();
+        ((**raw_env).v1_1.DeleteLocalRef)(raw_env, local);
+    }
+    assert!(a1.is_same_object(&wrapped).unwrap());
+    assert!(!a1.is_same_object(&a2).unwrap());
+
+    let vm2 = Vm::new().unwrap();
+    let env2 = vm2.env().unwrap();
+    let other_cls = env2.define_class("usagi/HelperA").unwrap();
+    let other_obj = env2.alloc_object(&other_cls).unwrap();
+    assert!(a1.is_instance_of(&other_cls).is_err());
+    assert!(!a1.is_same_object(&other_obj).unwrap());
 }

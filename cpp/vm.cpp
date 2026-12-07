@@ -143,6 +143,23 @@ jint usagi_detach_current_thread_hook(JavaVM *java_vm) {
   return vm->orig_detach(java_vm);
 }
 
+jint usagi_throw_new_hook(JNIEnv *env, jclass c, const char *message) {
+  static const auto orig =
+      jnivm::VM::GetNativeInterfaceTemplate<false>().ThrowNew;
+  const jint status = orig(env, c, message ? message : "");
+  if (status == JNI_OK && env && c) {
+    auto *jenv = jnivm::ENV::FromJNIEnv(env);
+    if (jenv && jenv->current_exception) {
+      auto cls =
+          jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(jenv, c);
+      if (cls) {
+        jenv->current_exception->clazz = cls;
+      }
+    }
+  }
+  return status;
+}
+
 } // namespace
 
 UsagiJniVm::UsagiJniVm() : jnivm::VM(true) {
@@ -160,6 +177,7 @@ UsagiJniVm::UsagiJniVm() : jnivm::VM(true) {
     ni.AllocObject = usagi_alloc_object_hook;
     ni.DeleteGlobalRef = usagi_delete_global_ref_hook;
     ni.FindClass = usagi_find_class_hook;
+    ni.ThrowNew = usagi_throw_new_hook;
   });
 
   initialize();
@@ -379,7 +397,7 @@ UsagiObject *usagi_vm_find_class(UsagiVm *vm, const char *internal_name) {
         jclass local = env->FindClass(internal_name);
         if (!local) {
           usagi::take_exception(env);
-          usagi::set_error("FindClass returned null");
+          usagi::set_error_if_empty("FindClass returned null");
           return nullptr;
         }
 

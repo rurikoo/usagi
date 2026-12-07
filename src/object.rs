@@ -172,6 +172,7 @@ impl<'env> Object<'env> {
         holder.0.downcast_ref::<T>()
     }
 
+    /// returns true if this object is an instance of class
     pub fn is_instance_of(&self, class: &Class<'_>) -> Result<bool, Error> {
         if !self.belongs_to_inner(class.as_object().vm_inner()) {
             return Err(Error::new(
@@ -196,6 +197,7 @@ impl<'env> Object<'env> {
         Ok(out != 0)
     }
 
+    /// returns true if both handles refer to the same Java object
     pub fn is_same_object(&self, other: &Object<'_>) -> Result<bool, Error> {
         let mut out = 0;
         let status = unsafe {

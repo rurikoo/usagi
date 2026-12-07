@@ -1,31 +1,24 @@
-#![allow(dead_code)]
-pub use jni_sys::{JNIEnv, JavaVM, jarray, jboolean, jclass, jlong, jobject, jstring, jvalue};
+pub use jni_sys::{
+    JNIEnv, JavaVM, jarray, jboolean, jclass, jint, jlong, jobject, jstring, jvalue,
+};
 use std::{
     ffi::{c_char, c_int, c_void},
     marker::{PhantomData, PhantomPinned},
 };
 
-/// jni's jint
-/// hm should i remove this and just use jni_sys's jnit?
-/// prolly no cuz they are same thing
-pub type Jint = i32;
+pub const JNI_OK: jint = 0;
+pub const JNI_COMMIT: jint = 1;
+pub const JNI_ABORT: jint = 2;
 
-pub const JNI_OK: Jint = 0;
-pub const JNI_ERR: Jint = -1;
-pub const JNI_COMMIT: Jint = 1;
-pub const JNI_ABORT: Jint = 2;
-
-pub const USAGI_OK: Jint = 0;
-pub const USAGI_ERROR: Jint = -1;
-pub const USAGI_BUFFER_TOO_SMALL: Jint = -2;
-pub const USAGI_EXCEPTION: Jint = -3;
+pub const USAGI_OK: jint = 0;
+pub const USAGI_ERROR: jint = -1;
+pub const USAGI_EXCEPTION: jint = -3;
 
 pub const USAGI_OBJECT_KIND_OBJECT: c_int = 0;
 pub const USAGI_OBJECT_KIND_CLASS: c_int = 1;
 pub const USAGI_OBJECT_KIND_STRING: c_int = 2;
 pub const USAGI_OBJECT_KIND_ARRAY: c_int = 3;
 
-pub const USAGI_ARRAY_KIND_NONE: c_int = 0;
 pub const USAGI_ARRAY_KIND_BOOLEAN: c_int = 1;
 pub const USAGI_ARRAY_KIND_BYTE: c_int = 2;
 pub const USAGI_ARRAY_KIND_CHAR: c_int = 3;
@@ -42,7 +35,7 @@ pub type MethodCallback = unsafe extern "C" fn(
     receiver: jobject,
     args: *const jvalue,
     out_value: *mut jvalue,
-) -> Jint;
+) -> jint;
 
 pub type MethodDrop = unsafe extern "C" fn(user_data: *mut c_void);
 pub type DataDrop = unsafe extern "C" fn(data: *mut c_void);
@@ -71,11 +64,11 @@ unsafe extern "C" {
         vm: *mut UsagiVm,
         out_env: *mut *mut JNIEnv,
         out_attached: *mut c_int,
-    ) -> Jint;
+    ) -> jint;
 
-    pub fn usagi_vm_detach_current_thread(vm: *mut UsagiVm) -> Jint;
+    pub fn usagi_vm_detach_current_thread(vm: *mut UsagiVm) -> jint;
 
-    pub fn usagi_vm_generate_class_dump(vm: *mut UsagiVm, path: *const c_char) -> Jint;
+    pub fn usagi_vm_generate_class_dump(vm: *mut UsagiVm, path: *const c_char) -> jint;
 
     pub fn usagi_vm_find_class(vm: *mut UsagiVm, internal_name: *const c_char) -> *mut UsagiObject;
 
@@ -91,7 +84,6 @@ unsafe extern "C" {
     pub fn usagi_object_array_kind(object: *const UsagiObject) -> c_int;
     pub fn usagi_object_array_element_class(object: *const UsagiObject) -> *const c_char;
     pub fn usagi_object_class_name(object: *const UsagiObject) -> *const c_char;
-    pub fn usagi_object_get_data(object: *const UsagiObject) -> *mut c_void;
     pub fn usagi_object_get_data_with_tag(
         object: *const UsagiObject,
         expected_tag: *const c_void,
@@ -100,40 +92,40 @@ unsafe extern "C" {
         object: *const UsagiObject,
         class_name: *const c_char,
         out_is_instance: *mut c_int,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_object_is_instance_of(
         object: *const UsagiObject,
         class_object: *const UsagiObject,
         out_is_instance: *mut c_int,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_object_is_same(
         a: *const UsagiObject,
         b: *const UsagiObject,
         out_is_same: *mut c_int,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_class_is_assignable_from_names(
         object: *const UsagiObject,
         sub_class_name: *const c_char,
         super_class_name: *const c_char,
         out_is_assignable: *mut c_int,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_class_is_assignable_from(
         sub_class: *const UsagiObject,
         super_class: *const UsagiObject,
         out_is_assignable: *mut c_int,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_class_set_superclass(
         class_object: *mut UsagiObject,
         super_class: *const UsagiObject,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_class_add_interface(
         class_object: *mut UsagiObject,
         interface_class: *const UsagiObject,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_class_get_superclass(
         class_object: *const UsagiObject,
         out_superclass: *mut *mut UsagiObject,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_object_jobject(object: *const UsagiObject) -> jobject;
     pub fn usagi_object_to_local_ref(env: *mut JNIEnv, object: *const UsagiObject) -> jobject;
     pub fn usagi_wrap_jobject(
@@ -174,43 +166,43 @@ unsafe extern "C" {
         element_class: *const UsagiObject,
         init: *const UsagiObject,
     ) -> *mut UsagiObject;
-    pub fn usagi_array_length(array: *const UsagiObject, out_length: *mut usize) -> Jint;
+    pub fn usagi_array_length(array: *const UsagiObject, out_length: *mut usize) -> jint;
     pub fn usagi_object_array_get(
         array: *const UsagiObject,
         index: usize,
         out_element: *mut *mut UsagiObject,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_object_array_set(
         array: *mut UsagiObject,
         index: usize,
         value: *const UsagiObject,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_array_get_region(
         array: *const UsagiObject,
         element_kind: c_int,
         start: usize,
         length: usize,
         buffer: *mut c_void,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_array_set_region(
         array: *mut UsagiObject,
         element_kind: c_int,
         start: usize,
         length: usize,
         buffer: *const c_void,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_array_get_elements(
         array: *mut UsagiObject,
         element_kind: c_int,
         out_ptr: *mut *mut c_void,
         out_is_copy: *mut jboolean,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_array_release_elements(
         array: *mut UsagiObject,
         element_kind: c_int,
         ptr: *mut c_void,
-        mode: Jint,
-    ) -> Jint;
+        mode: jint,
+    ) -> jint;
 
     pub fn usagi_vm_new_direct_byte_buffer(
         vm: *mut UsagiVm,
@@ -220,20 +212,20 @@ unsafe extern "C" {
     pub fn usagi_direct_buffer_address(
         buffer: *const UsagiObject,
         out_address: *mut *mut c_void,
-    ) -> Jint;
+    ) -> jint;
     pub fn usagi_direct_buffer_capacity(
         buffer: *const UsagiObject,
         out_capacity: *mut jlong,
-    ) -> Jint;
+    ) -> jint;
 
-    pub fn usagi_string_utf16_length(object: *const UsagiObject, out_length: *mut usize) -> Jint;
+    pub fn usagi_string_utf16_length(object: *const UsagiObject, out_length: *mut usize) -> jint;
 
     pub fn usagi_string_copy_utf16(
         object: *const UsagiObject,
         buffer: *mut u16,
         capacity: usize,
         out_length: *mut usize,
-    ) -> Jint;
+    ) -> jint;
 
     pub fn usagi_class_get_method(
         class_object: *const UsagiObject,
@@ -258,7 +250,7 @@ unsafe extern "C" {
         user_data: *mut c_void,
         callback: Option<MethodCallback>,
         drop: Option<MethodDrop>,
-    ) -> Jint;
+    ) -> jint;
 
     pub fn usagi_class_register_field(
         class_object: *mut UsagiObject,
@@ -270,7 +262,7 @@ unsafe extern "C" {
         user_data: *mut c_void,
         callback: Option<MethodCallback>,
         drop: Option<MethodDrop>,
-    ) -> Jint;
+    ) -> jint;
 
     pub fn usagi_class_get_field(
         class_object: *const UsagiObject,
@@ -289,7 +281,7 @@ unsafe extern "C" {
         out_value: *mut jvalue,
         out_object_kind: c_int,
         out_object: *mut *mut UsagiObject,
-    ) -> Jint;
+    ) -> jint;
 
     pub fn usagi_field_set(
         class_object: *const UsagiObject,
@@ -298,7 +290,7 @@ unsafe extern "C" {
         is_static: c_int,
         field_kind: c_char,
         value: jvalue,
-    ) -> Jint;
+    ) -> jint;
 
     pub fn usagi_set_error(message: *const c_char);
 
@@ -312,7 +304,7 @@ unsafe extern "C" {
         out_value: *mut jvalue,
         out_object_kind: c_int,
         out_object: *mut *mut UsagiObject,
-    ) -> Jint;
+    ) -> jint;
 
     pub fn usagi_last_error() -> *const c_char;
 }

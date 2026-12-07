@@ -12,6 +12,11 @@ publish = false
 doctest = false
 path = "src/lib.rs"
 
+[features]
+default = ["jnivm-debug"]
+jnivm-trace = []
+jnivm-debug = []
+
 [build-dependencies]
 cmake = "0.1.58"
 

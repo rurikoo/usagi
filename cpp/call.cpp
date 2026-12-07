@@ -134,7 +134,7 @@ void *usagi_class_get_method(const UsagiObject *class_object, const char *name,
 
         if (!id) {
           usagi::take_exception(env);
-          usagi::set_error("method lookup returned null");
+          usagi::set_error_if_empty("method lookup returned null");
           return nullptr;
         }
 

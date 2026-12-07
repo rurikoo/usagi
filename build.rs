@@ -67,8 +67,14 @@ fn main() {
         }
     }
 
-    let trace = env_flag("USAGI_JNIVM_TRACE", false);
-    let debug = env_flag("USAGI_JNIVM_DEBUG", true);
+    let trace = env_flag(
+        "USAGI_JNIVM_TRACE",
+        env::var_os("CARGO_FEATURE_JNIVM_TRACE").is_some(),
+    );
+    let debug = env_flag(
+        "USAGI_JNIVM_DEBUG",
+        env::var_os("CARGO_FEATURE_JNIVM_DEBUG").is_some(),
+    );
     let gc = env_flag("USAGI_JNIVM_GC", true);
 
     let dst = cmake::Config::new(&manifest_dir)

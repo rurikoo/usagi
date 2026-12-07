@@ -464,3 +464,88 @@ fn concurrent_vm_drop_while_callback_dispatches_nested_method_does_not_crash() {
         assert!(result.join().unwrap());
     }
 }
+
+#[test]
+fn raw_jni_throw_new_preserves_class_and_message() {
+    let vm = Vm::new().unwrap();
+    let env = vm.env().unwrap();
+    let class = env.define_class("usagi/ThrowMessage").unwrap();
+
+    class
+        .register_static_method("throwMsg", "()I", |env, _| {
+            let raw_env = env.raw_jni_env().as_ptr();
+            let ex_name = CString::new("java/lang/IllegalStateException").unwrap();
+            let ex_msg = CString::new("invalid surface state").unwrap();
+            unsafe {
+                let v1_1 = (**raw_env).v1_1;
+                let ex_cls = (v1_1.FindClass)(raw_env, ex_name.as_ptr());
+                assert_eq!((v1_1.ThrowNew)(raw_env, ex_cls, ex_msg.as_ptr()), 0);
+                (v1_1.DeleteLocalRef)(raw_env, ex_cls);
+            }
+            Ok(Value::Int(0))
+        })
+        .unwrap();
+
+    class
+        .register_static_method("throwNullMsg", "()I", |env, _| {
+            let raw_env = env.raw_jni_env().as_ptr();
+            let ex_name = CString::new("java/lang/IllegalStateException").unwrap();
+            unsafe {
+                let v1_1 = (**raw_env).v1_1;
+                let ex_cls = (v1_1.FindClass)(raw_env, ex_name.as_ptr());
+                assert_eq!((v1_1.ThrowNew)(raw_env, ex_cls, std::ptr::null()), 0);
+                (v1_1.DeleteLocalRef)(raw_env, ex_cls);
+            }
+            Ok(Value::Int(0))
+        })
+        .unwrap();
+
+    class
+        .register_static_field_getter("brokenField", "I", |env| {
+            let raw_env = env.raw_jni_env().as_ptr();
+            let ex_name = CString::new("java/lang/IllegalArgumentException").unwrap();
+            let ex_msg = CString::new("bad field value").unwrap();
+            unsafe {
+                let v1_1 = (**raw_env).v1_1;
+                let ex_cls = (v1_1.FindClass)(raw_env, ex_name.as_ptr());
+                assert_eq!((v1_1.ThrowNew)(raw_env, ex_cls, ex_msg.as_ptr()), 0);
+                (v1_1.DeleteLocalRef)(raw_env, ex_cls);
+            }
+            Ok(Value::Int(0))
+        })
+        .unwrap();
+
+    let m = class.static_method("throwMsg", "()I").unwrap();
+    let err = m
+        .call(None, &[])
+        .err()
+        .expect("call should fail")
+        .to_string();
+    assert!(
+        err.contains("java/lang/IllegalStateException") && err.contains("invalid surface state"),
+        "unexpected error message: {err}"
+    );
+
+    let m_null = class.static_method("throwNullMsg", "()I").unwrap();
+    let err_null = m_null
+        .call(None, &[])
+        .err()
+        .expect("call with null message should fail")
+        .to_string();
+    assert!(
+        err_null.contains("java/lang/IllegalStateException"),
+        "unexpected null-message error: {err_null}"
+    );
+
+    let field = class.static_field("brokenField", "I").unwrap();
+    let field_err = field
+        .get(None)
+        .err()
+        .expect("field get should fail")
+        .to_string();
+    assert!(
+        field_err.contains("java/lang/IllegalArgumentException")
+            && field_err.contains("bad field value"),
+        "unexpected field error message: {field_err}"
+    );
+}
