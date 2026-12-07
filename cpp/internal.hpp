@@ -59,6 +59,7 @@ struct DataObject : public jnivm::Object {
 
 void clear_error() noexcept;
 void set_error(const char *message) noexcept;
+void set_error_if_empty(const char *message) noexcept;
 const std::string &current_error() noexcept;
 
 bool valid_vm(const UsagiVm *vm) noexcept;

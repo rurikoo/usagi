@@ -107,7 +107,7 @@ pub(crate) unsafe extern "C" fn trampoline(
     receiver: ffi::jobject,
     args: *const jvalue,
     out_value: *mut jvalue,
-) -> ffi::Jint {
+) -> ffi::jint {
     if user_data.is_null() {
         return fail(Error::new("callback", "null callback user_data"));
     }
@@ -399,7 +399,7 @@ unsafe fn write_return(
     Ok(())
 }
 
-fn fail(error: Error) -> ffi::Jint {
+fn fail(error: Error) -> ffi::jint {
     let message = error.to_string().replace('\0', " ");
 
     if let Ok(message) = CString::new(message) {

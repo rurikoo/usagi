@@ -66,12 +66,11 @@ bool object_assignable_to_class(JNIEnv *env, jobject obj, jclass target) {
   if (!obj) {
     return true;
   }
-  jclass target_obj = env->FindClass("java/lang/Object");
-  if (target_obj) {
-    usagi::LocalRefGuard obj_guard{env, target_obj};
-    if (env->IsSameObject(target, target_obj)) {
-      return true;
-    }
+  auto *jenv = jnivm::ENV::FromJNIEnv(env);
+  auto target_cl =
+      jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(jenv, target);
+  if (target_cl && target_cl->nativeprefix == "java/lang/Object") {
+    return true;
   }
   return usagi::is_instance_of_safe(env, obj, target);
 }
@@ -135,7 +134,7 @@ UsagiObject *usagi_vm_new_primitive_array(UsagiVm *vm, int array_kind,
 
         if (!local) {
           usagi::take_exception(env);
-          usagi::set_error("New<Type>Array returned null");
+          usagi::set_error_if_empty("New<Type>Array returned null");
           return nullptr;
         }
 
@@ -202,7 +201,7 @@ UsagiObject *usagi_vm_new_object_array(UsagiVm *vm, size_t length,
             static_cast<jclass>(element_class->global_ref), local_init);
         if (!local) {
           usagi::take_exception(env);
-          usagi::set_error("NewObjectArray returned null");
+          usagi::set_error_if_empty("NewObjectArray returned null");
           return nullptr;
         }
         usagi::LocalRefGuard guard{env, local};
@@ -236,7 +235,7 @@ jint usagi_array_length(const UsagiObject *array, size_t *out_length) {
             env->GetArrayLength(static_cast<jarray>(array->global_ref));
         if (len < 0) {
           usagi::take_exception(env);
-          usagi::set_error("failed to get java array length");
+          usagi::set_error_if_empty("failed to get java array length");
           return USAGI_ERROR;
         }
 
@@ -282,7 +281,7 @@ jint usagi_object_array_get(const UsagiObject *array, size_t index,
         }
         usagi::LocalRefGuard guard{env, elem};
         if (usagi::take_exception(env)) {
-          usagi::set_error("failed to read object array element");
+          usagi::set_error_if_empty("failed to read object array element");
           return USAGI_ERROR;
         }
         if (elem) {
@@ -334,9 +333,17 @@ jint usagi_object_array_set(UsagiObject *array, size_t index,
         usagi::LocalRefGuard val_guard{env, local_val};
 
         if (local_val && !array->array_element_class.empty()) {
-          jclass elem_cls = env->FindClass(array->array_element_class.c_str());
+          auto elem_cl = usagi::find_class_no_create(
+              array->owner, array->array_element_class.c_str());
+          if (!elem_cl) {
+            usagi::set_error("failed to resolve array element class");
+            return USAGI_ERROR;
+          }
+          auto *jenv = jnivm::ENV::FromJNIEnv(env);
+          jclass elem_cls =
+              jnivm::JNITypes<std::shared_ptr<jnivm::Class>>::ToJNIType(
+                  jenv, elem_cl);
           if (!elem_cls) {
-            usagi::take_exception(env);
             usagi::set_error("failed to resolve array element class");
             return USAGI_ERROR;
           }
@@ -352,7 +359,7 @@ jint usagi_object_array_set(UsagiObject *array, size_t index,
           env->SetObjectArrayElement(arr, static_cast<jsize>(index), local_val);
         }
         if (usagi::take_exception(env)) {
-          usagi::set_error("failed to set object array element");
+          usagi::set_error_if_empty("failed to set object array element");
           return USAGI_ERROR;
         }
         usagi::clear_error();
@@ -444,7 +451,7 @@ jint usagi_array_get_region(const UsagiObject *array, int element_kind,
         }
 
         if (usagi::take_exception(env)) {
-          usagi::set_error("failed to read array region");
+          usagi::set_error_if_empty("failed to read array region");
           return USAGI_ERROR;
         }
 
@@ -532,7 +539,7 @@ jint usagi_array_set_region(UsagiObject *array, int element_kind,
         }
 
         if (usagi::take_exception(env)) {
-          usagi::set_error("failed to write array region");
+          usagi::set_error_if_empty("failed to write array region");
           return USAGI_ERROR;
         }
 
@@ -609,7 +616,7 @@ jint usagi_array_get_elements(UsagiObject *array, int element_kind,
         }
 
         if (usagi::take_exception(env)) {
-          usagi::set_error("failed to pin array elements");
+          usagi::set_error_if_empty("failed to pin array elements");
           return USAGI_ERROR;
         }
 
@@ -686,7 +693,7 @@ jint usagi_array_release_elements(UsagiObject *array, int element_kind,
         }
 
         if (usagi::take_exception(env)) {
-          usagi::set_error("failed to release array elements");
+          usagi::set_error_if_empty("failed to release array elements");
           return USAGI_ERROR;
         }
 

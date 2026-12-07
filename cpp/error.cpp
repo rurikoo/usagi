@@ -16,6 +16,12 @@ void set_error(const char *message) noexcept {
   }
 }
 
+void set_error_if_empty(const char *message) noexcept {
+  if (last_error.empty()) {
+    set_error(message);
+  }
+}
+
 const std::string &current_error() noexcept { return last_error; }
 
 bool valid_vm(const UsagiVm *vm) noexcept {
@@ -48,15 +54,50 @@ bool take_exception(JNIEnv *env) noexcept {
     return false;
   }
 
+  bool had_exception = false;
   try {
-    if (env->ExceptionCheck()) {
-      env->ExceptionClear();
-      return true;
+    if (!env->ExceptionCheck()) {
+      return false;
     }
+    had_exception = true;
+
+    std::shared_ptr<jnivm::Throwable> exc;
+    if (auto *jenv = jnivm::ENV::FromJNIEnv(env)) {
+      exc = jenv->current_exception;
+    }
+    env->ExceptionClear();
+
+    if (last_error.empty() && exc) {
+      std::string class_name;
+      if (auto cls = exc->clazz.lock()) {
+        class_name = cls->nativeprefix;
+      }
+
+      std::string detail;
+      if (exc->except) {
+        try {
+          std::rethrow_exception(exc->except);
+        } catch (const std::exception &e) {
+          if (e.what() && e.what()[0] != '\0') {
+            detail = e.what();
+          }
+        } catch (...) {
+        }
+      }
+
+      if (!class_name.empty() && !detail.empty()) {
+        last_error = class_name + ": " + detail;
+      } else if (!detail.empty()) {
+        last_error = std::move(detail);
+      } else if (!class_name.empty()) {
+        last_error = std::move(class_name);
+      }
+    }
+    return true;
   } catch (...) {
   }
 
-  return false;
+  return had_exception;
 }
 
 } // namespace usagi

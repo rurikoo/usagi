@@ -182,7 +182,7 @@ UsagiObject *make_object_handle(const std::shared_ptr<jnivm::VM> &vm,
   jobject global_ref = env->NewGlobalRef(ref);
   if (!global_ref) {
     take_exception(env);
-    set_error("failed to create global JNI reference");
+    set_error_if_empty("failed to create global JNI reference");
     return nullptr;
   }
 
@@ -310,7 +310,7 @@ UsagiObject *usagi_vm_new_string_utf16(UsagiVm *vm, const uint16_t *units,
         jstring local = env->NewString(chars, static_cast<jsize>(length));
         if (!local) {
           usagi::take_exception(env);
-          usagi::set_error("NewString returned null");
+          usagi::set_error_if_empty("NewString returned null");
           return nullptr;
         }
 
@@ -691,7 +691,7 @@ jint usagi_class_get_superclass(const UsagiObject *class_object,
         jclass sup =
             env->GetSuperclass(static_cast<jclass>(class_object->global_ref));
         if (usagi::take_exception(env)) {
-          usagi::set_error("GetSuperclass threw an exception");
+          usagi::set_error_if_empty("GetSuperclass threw an exception");
           return USAGI_ERROR;
         }
         if (sup) {
@@ -822,7 +822,7 @@ UsagiObject *usagi_vm_new_object(UsagiVm *vm, const UsagiObject *class_object,
         jmethodID ctor = env->GetMethodID(cls, "<init>", signature);
         if (!ctor) {
           usagi::take_exception(env);
-          usagi::set_error("constructor lookup returned null");
+          usagi::set_error_if_empty("constructor lookup returned null");
           return nullptr;
         }
 
@@ -957,7 +957,7 @@ jobject usagi_object_to_local_ref(JNIEnv *env, const UsagiObject *object) {
         jobject local = env->NewLocalRef(object->global_ref);
         if (!local) {
           usagi::take_exception(env);
-          usagi::set_error("failed to create local JNI reference");
+          usagi::set_error_if_empty("failed to create local JNI reference");
           return nullptr;
         }
 
@@ -1015,7 +1015,7 @@ jint usagi_string_utf16_length(const UsagiObject *object, size_t *out_length) {
             env->GetStringLength(static_cast<jstring>(object->global_ref));
         if (length < 0) {
           usagi::take_exception(env);
-          usagi::set_error("failed to obtain Java string length");
+          usagi::set_error_if_empty("failed to obtain Java string length");
           return USAGI_ERROR;
         }
 
@@ -1049,7 +1049,7 @@ jint usagi_string_copy_utf16(const UsagiObject *object, uint16_t *buffer,
         const jsize length = env->GetStringLength(string);
         if (length < 0) {
           usagi::take_exception(env);
-          usagi::set_error("failed to obtain Java string length");
+          usagi::set_error_if_empty("failed to obtain Java string length");
           return USAGI_ERROR;
         }
 
@@ -1071,7 +1071,7 @@ jint usagi_string_copy_utf16(const UsagiObject *object, uint16_t *buffer,
 
         if (!chars && required != 0) {
           usagi::take_exception(env);
-          usagi::set_error("failed to access Java string characters");
+          usagi::set_error_if_empty("failed to access Java string characters");
           return USAGI_ERROR;
         }
 

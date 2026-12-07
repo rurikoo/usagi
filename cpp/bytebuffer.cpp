@@ -26,7 +26,7 @@ UsagiObject *usagi_vm_new_direct_byte_buffer(UsagiVm *vm, void *address,
         jobject local = env->NewDirectByteBuffer(address, capacity);
         if (!local) {
           usagi::take_exception(env);
-          usagi::set_error("NewDirectByteBuffer returned null");
+          usagi::set_error_if_empty("NewDirectByteBuffer returned null");
           return nullptr;
         }
 
