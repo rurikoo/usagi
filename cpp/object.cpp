@@ -224,7 +224,11 @@ find_class_no_create(const std::shared_ptr<jnivm::VM> &vm,
   }
   std::lock_guard<std::mutex> lock(vm->mtx);
   auto it = vm->classes.find(class_name);
-  return it == vm->classes.end() ? nullptr : it->second;
+  if (it == vm->classes.end()) {
+    return nullptr;
+  }
+  init_class_hierarchy_locked(vm.get(), it->second);
+  return it->second;
 }
 
 void init_class_hierarchy_locked(jnivm::VM *vm,
