@@ -144,16 +144,16 @@ public:
 
 #define USAGI_DEFINE_INVOKE(type)                                              \
   type StaticInvoke(jnivm::ENV *jenv, jnivm::Class *, const jvalue *values,    \
-                    jnivm::impl::MethodHandleBase<type>) override {            \
+                    jnivm::impl::MethodTag<type>) override {                   \
     return invoke<type>(jenv, true, nullptr, values);                          \
   }                                                                            \
   type InstanceInvoke(jnivm::ENV *jenv, jobject obj, const jvalue *values,     \
-                      jnivm::impl::MethodHandleBase<type>) override {          \
+                      jnivm::impl::MethodTag<type>) override {                 \
     return invoke<type>(jenv, false, obj, values);                             \
   }                                                                            \
   type NonVirtualInstanceInvoke(                                               \
       jnivm::ENV *jenv, jobject obj, const jvalue *values,                     \
-      jnivm::impl::MethodHandleBase<type>) override {                          \
+      jnivm::impl::MethodTag<type>) override {                                 \
     return invoke<type>(jenv, false, obj, values);                             \
   }
 
@@ -263,23 +263,23 @@ public:
 
 #define USAGI_DEFINE_FIELD(type)                                               \
   type StaticGet(jnivm::ENV *jenv, jnivm::Class *, const jvalue *,             \
-                 jnivm::impl::MethodHandleBase<type>) override {               \
+                 jnivm::impl::MethodTag<type>) override {                      \
     return invoke_get<type>(jenv, true, nullptr);                              \
   }                                                                            \
   type InstanceGet(jnivm::ENV *jenv, jobject obj, const jvalue *,              \
-                   jnivm::impl::MethodHandleBase<type>) override {             \
+                   jnivm::impl::MethodTag<type>) override {                    \
     return invoke_get<type>(jenv, false, obj);                                 \
   }                                                                            \
   type NonVirtualInstanceGet(jnivm::ENV *jenv, jobject obj, const jvalue *,    \
-                             jnivm::impl::MethodHandleBase<type>) override {   \
+                             jnivm::impl::MethodTag<type>) override {          \
     return invoke_get<type>(jenv, false, obj);                                 \
   }                                                                            \
   void StaticSet(jnivm::ENV *jenv, jnivm::Class *, const jvalue *values,       \
-                 jnivm::impl::MethodHandleBase<type>) override {               \
+                 jnivm::impl::MethodTag<type>) override {                      \
     invoke_set<type>(jenv, true, nullptr, values);                             \
   }                                                                            \
   void InstanceSet(jnivm::ENV *jenv, jobject obj, const jvalue *values,        \
-                   jnivm::impl::MethodHandleBase<type>) override {             \
+                   jnivm::impl::MethodTag<type>) override {                    \
     invoke_set<type>(jenv, false, obj, values);                                \
   }
 
