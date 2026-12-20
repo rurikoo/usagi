@@ -55,17 +55,15 @@ jclass usagi_find_class_hook(JNIEnv *env, const char *name) {
   }
   auto *jenv = jnivm::ENV::FromJNIEnv(env);
   auto *vm = jenv->GetVM();
-  std::shared_ptr<jnivm::Class> cl;
-  {
+  std::shared_ptr<jnivm::Class> cl =
+      jnivm::InternalFindClass(jenv, name, false, true);
+  if (cl) {
     std::lock_guard<std::mutex> lock(vm->mtx);
-    cl = jnivm::InternalFindClass(jenv, name, false, true);
-    if (cl) {
-      init_class_hierarchy_locked(vm, cl);
-      if (std::strchr(name, '$')) {
-        for (const auto &kv : vm->classes) {
-          if (kv.second) {
-            init_class_hierarchy_locked(vm, kv.second);
-          }
+    init_class_hierarchy_locked(vm, cl);
+    if (std::strchr(name, '$')) {
+      for (const auto &kv : vm->classes) {
+        if (kv.second) {
+          init_class_hierarchy_locked(vm, kv.second);
         }
       }
     }
